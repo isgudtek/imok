@@ -304,8 +304,8 @@ Gaps and risks:
 - **Body/status details:** `413` uses plain text; slow-loris protection
   depends on Caddy timeouts; there is no per-request server timeout on ask
   beyond 60 s.
-- **Cloudflare API token** for wildcard DNS lives in `/root/frp-tunnel/.env`
-  on the VPS (outside this repo) and was shared in chat earlier — rotate it.
+- **Cloudflare API token** for wildcard DNS lives in an env file on the VPS
+  (outside this repo) and was shared in chat earlier — rotate it.
 - **VPS access** uses root password login on a non-standard port; the
   password was shared in chat earlier — rotate it and move to keys.
 - **Logs** are in memory only; a server restart loses the request history.
