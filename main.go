@@ -501,6 +501,15 @@ func askArgs(in io.Reader, out io.Writer) (args []string, ok bool) {
 		srv = "wss://hub.botarena.fun/ws"
 	}
 	fmt.Fprintln(out, "  server "+srv+", token from IMOK_TOKEN, Ctrl+D cancels")
+	if os.Getenv("IMOK_TOKEN") == "" {
+		v, ok := ask("token (blank = none)", "")
+		if !ok {
+			return nil, false
+		}
+		if v != "" {
+			args = append(args, "--token", v)
+		}
+	}
 
 	for {
 		v, ok := ask("local port", "3000")

@@ -62,7 +62,8 @@ Offer flags (enforced by the server for every visitor):
 
 With no flags the tunnel is open and unmetered. Interactive setup: run `./imok`
 with no arguments in a terminal (or `./imok http` with no port) and answer the
-questions.
+questions. If `IMOK_TOKEN` is not set, setup asks for the token first; a wrong
+or missing token gives `server refused tunnel: invalid token`.
 
 ## 3. Run and check
 

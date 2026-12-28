@@ -89,6 +89,10 @@ imok quick setup — Enter keeps the value in brackets
   max bytes, e.g. 10MB (0 = no limit) [0]:
 ```
 
+If `IMOK_TOKEN` is not set, the setup asks for the token first
+(`token (blank = none):`); the value goes to `--token`. With the env set, that
+line is skipped.
+
 `./imok` with no arguments and `./imok http` with no port both start this setup when
 stdin is a terminal. Ctrl+D cancels. With stdin as a pipe, both keep the old
 behaviour (usage or error), so scripts are not affected.
