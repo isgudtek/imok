@@ -1,3 +1,8 @@
 # built binaries
 /imok
 /imok-server
+
+# local agent skills installed for this machine
+/.agents/
+/.claude/
+/skills-lock.json
