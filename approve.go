@@ -3,31 +3,41 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"io"
 	"os"
 	"strings"
 	"sync"
 
 	"golang.org/x/term"
+
+	sdk "imok/pkg/imok"
 )
 
-// approver holds visitor requests that wait for the owner's OK in the
-// terminal. The owner types y (allow once), a (allow all for the session) or
-// n (deny), then Enter. Lines come from stdin; answers go over the tunnel
-// WebSocket.
-type approver struct {
-	st      *clientState
-	rep     *reporter
-	input   <-chan string
-	resolve chan askDoneMsg
-
-	mu    sync.Mutex
-	queue []askMsg
+// pendingAsk is one visitor request that waits for the owner's answer in the
+// terminal.
+type pendingAsk struct {
+	ev    sdk.AskEvent
+	reply chan askAnswer
 }
 
-func newApprover(st *clientState, rep *reporter, input <-chan string) *approver {
-	return &approver{st: st, rep: rep, input: input, resolve: make(chan askDoneMsg, 16)}
+type askAnswer struct {
+	allow  bool
+	always bool
+}
+
+// approver shows ask events from the SDK in the terminal and turns typed lines
+// (y = allow once, a = allow all for the session, n = deny, then Enter) into
+// answers.
+type approver struct {
+	rep   *reporter
+	input <-chan string
+
+	mu    sync.Mutex
+	queue []pendingAsk
+}
+
+func newApprover(rep *reporter, input <-chan string) *approver {
+	return &approver{rep: rep, input: input}
 }
 
 // startStdin reads lines from stdin when it is a terminal. It returns nil when
@@ -48,46 +58,62 @@ func startStdin(r io.Reader) <-chan string {
 	return ch
 }
 
-func (a *approver) head() *askMsg {
+// head returns the oldest pending ask, without the lock held.
+func (a *approver) headLocked() *askMsg {
 	if len(a.queue) == 0 {
 		return nil
 	}
-	q := a.queue[0]
-	return &q
+	q := a.queue[0].ev
+	return &askMsg{ID: q.ID, Method: q.Method, Path: q.Path, IP: q.IP, Price: q.Price}
 }
 
-// add queues one ask from the server and shows it in the terminal.
-func (a *approver) add(q askMsg) {
+// ask queues one ask from the SDK and waits for the owner's answer or the end
+// of the tunnel.
+func (a *approver) ask(ctx context.Context, ev sdk.AskEvent) (allow, always bool) {
+	p := pendingAsk{ev: ev, reply: make(chan askAnswer, 1)}
 	a.mu.Lock()
-	a.queue = append(a.queue, q)
-	head := a.head()
+	a.queue = append(a.queue, p)
+	head := a.headLocked()
 	a.mu.Unlock()
 	a.rep.SetAsk(head)
+
+	select {
+	case ans := <-p.reply:
+		return ans.allow, ans.always
+	case <-ctx.Done():
+		a.done(ev.ID, "cancelled")
+		return false, false
+	}
 }
 
-// remove drops an ask that the server already resolved (for example timeout).
-func (a *approver) remove(id uint64) {
+// done drops an ask the server already resolved (timeout, allow-all, ...) and
+// releases its waiter.
+func (a *approver) done(id uint64, result string) {
 	a.mu.Lock()
-	for i, q := range a.queue {
-		if q.ID == id {
+	for i, p := range a.queue {
+		if p.ev.ID == id {
 			a.queue = append(a.queue[:i], a.queue[i+1:]...)
+			a.mu.Unlock()
+			select {
+			case p.reply <- askAnswer{}:
+			default:
+			}
+			a.mu.Lock()
 			break
 		}
 	}
-	head := a.head()
+	head := a.headLocked()
 	a.mu.Unlock()
 	a.rep.SetAsk(head)
 }
 
-// run reads owner answers and server results until ctx ends.
+// run reads owner answers until ctx ends.
 func (a *approver) run(ctx context.Context) {
 	input := a.input
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case d := <-a.resolve:
-			a.remove(d.ID)
 		case line, ok := <-input:
 			if !ok {
 				input = nil
@@ -98,14 +124,15 @@ func (a *approver) run(ctx context.Context) {
 	}
 }
 
+// answer applies one typed line to the oldest pending ask.
 func (a *approver) answer(line string) {
 	cmd := strings.ToLower(strings.TrimSpace(line))
-	var allow, always bool
+	ans := askAnswer{}
 	switch cmd {
 	case "y", "yes", "allow", "1":
-		allow = true
+		ans.allow = true
 	case "a", "always", "all":
-		allow, always = true, true
+		ans.allow, ans.always = true, true
 	case "n", "no", "deny", "0":
 	default:
 		return
@@ -115,23 +142,18 @@ func (a *approver) answer(line string) {
 		a.mu.Unlock()
 		return
 	}
-	q := a.queue[0]
+	p := a.queue[0]
 	a.queue = a.queue[1:]
-	if always {
-		// Allow-all also answers every other waiting visitor.
+	if ans.always {
+		// Allow-all also covers every other waiting visitor; the server
+		// resolves them and sends askDone for each.
 		a.queue = nil
 	}
-	head := a.head()
+	head := a.headLocked()
 	a.mu.Unlock()
-	payload, _ := json.Marshal(decisionMsg{ID: q.ID, Allow: allow, Always: always})
-	_ = a.st.send(frameDecision, 0, payload)
-	a.rep.SetAsk(head)
-}
-
-// gotResult feeds a server askDoneMsg into the approver loop.
-func (a *approver) gotResult(d askDoneMsg) {
 	select {
-	case a.resolve <- d:
+	case p.reply <- ans:
 	default:
 	}
+	a.rep.SetAsk(head)
 }

@@ -5,9 +5,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Replace with your own shared token. Clients must pass the same value.
+# Shared token: full tunnels (custom names, longer sessions). Clients without
+# it get the anonymous sandbox (random name, 15m, 50 req, 5 MB).
 Environment=IMOK_TOKEN=replace-with-your-token
-ExecStart=/opt/imok/imok-server server --listen 172.18.0.1:8088 --base-domain example.com --control-host hub.example.com --public-scheme https --max-lifetime 1h
+# Admin token for the inspector, /requests.json and /_ask. Falls back to
+# IMOK_TOKEN when unset. Use a different value in production.
+Environment=IMOK_ADMIN_TOKEN=replace-with-your-admin-token
+ExecStart=/opt/imok/imok-server server --listen 172.18.0.1:8088 --base-domain example.com --control-host hub.example.com --public-scheme https --max-lifetime 1h --rate-limit 5 --rate-burst 10 --max-concurrent 32
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

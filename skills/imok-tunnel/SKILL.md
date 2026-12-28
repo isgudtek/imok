@@ -55,6 +55,7 @@ Offer flags (enforced by the server for every visitor):
 | Flag | Meaning | Refusal |
 |---|---|---|
 | `--approve` (or `--access ask`) | Owner must allow each new request in the terminal: `y` + Enter allow once, `a` + Enter allow all for the session, `n` + Enter deny. No answer in 60 s = deny. | `403` |
+| `--one-way` | One-way data diode: the visitor gets `202 Accepted` with `{"status":"accepted","stream_id":N}` at once; whatever the local app answers is discarded and never leaves the host. | — |
 | `--price N` | Each allowed request costs N credits. Response carries `X-Imok-Cost: N`. | — |
 | `--budget N` | Most credits visitors may spend. | `402` |
 | `--max-requests N` | Most allowed requests for this tunnel. | `429` |
@@ -62,8 +63,22 @@ Offer flags (enforced by the server for every visitor):
 
 With no flags the tunnel is open and unmetered. Interactive setup: run `./imok`
 with no arguments in a terminal (or `./imok http` with no port) and answer the
-questions. If `IMOK_TOKEN` is not set, setup asks for the token first; a wrong
-or missing token gives `server refused tunnel: invalid token`.
+questions. If `IMOK_TOKEN` is not set, setup asks for the token first; leave it
+blank for the anonymous sandbox.
+
+No token = anonymous sandbox on a token-protected server: random subdomain
+only (a `--name` or `--domain` is refused), 15 minutes, 50 requests, 5 MB,
+tighter rate limits. Credits are ignored. The terminal shows `sandbox mode
+(15m / 50 req)`.
+
+Other ways to use imok:
+- **Go SDK** (`imok/pkg/imok`): `imok.Listen(ctx, imok.Config{LocalAddr:
+  "127.0.0.1:3000", OneWay: true, OnAsk: func(imok.AskEvent) bool { return true }})`
+  returns a `Tunnel` with `URL` and `Close()`. No terminal dependencies.
+- **MCP** for agents (`imok mcp`): JSON-RPC 2.0 over stdio with tools
+  `open_tunnel` (port, ttl default `10m`, one-way by default), `list_requests`
+  (time, method, path, status only) and `close_tunnel`. Uses `IMOK_SERVER` and
+  `IMOK_TOKEN`.
 
 ## 3. Run and check
 
@@ -79,9 +94,10 @@ curl -i https://myapp.botarena.fun/
 ```
 
 The client shows the URL, a QR code, the request log, the free-plan clock
-(1 hour on the public server, then the tunnel closes and the client stops),
-`mode open` or `mode ask-first`, the meter (`meter 4/15 cr @5`) and the caps.
-Refused requests (`403`, `402`, `429`) stay in the log.
+(1 hour on the public server, 15 minutes in the sandbox, then the tunnel closes
+and the client stops), `mode open` or `mode ask-first`, `diode one-way` when
+set, the meter (`meter 4/15 cr @5`) and the caps. Refused requests (`403`,
+`402`, `429`, including flood `429`s) stay in the log.
 
 ## 4. Get creative
 
@@ -109,3 +125,9 @@ Refused requests (`403`, `402`, `429`) stay in the log.
   tunnel session: a reconnect starts a fresh meter and budget.
 - The approval answer is the owner's terminal only. No browser approval page.
 - The public service uses one shared token and a 1-hour session limit.
+- Flood limits: default 5 requests/s per visitor IP per tunnel (burst 10) and
+  32 open requests per tunnel; sandbox 2/s (burst 4) and 8 open requests.
+  Over a limit the visitor gets `429`.
+- In one-way mode request bytes count toward `--max-bytes`.
+- A wrong token or a refused name stops the client (`server refused tunnel:
+  ...`); the server control host (inspector) needs the admin token.

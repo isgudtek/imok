@@ -51,6 +51,7 @@ type policyMsg struct {
 	Budget      int64  `json:"budget,omitempty"`
 	MaxRequests uint64 `json:"maxRequests,omitempty"`
 	MaxBytes    int64  `json:"maxBytes,omitempty"`
+	OneWay      bool   `json:"oneWay,omitempty"`
 }
 
 // askMsg tells the client that a visitor request waits for the owner's OK.
@@ -77,9 +78,11 @@ type decisionMsg struct {
 }
 
 type acceptedMsg struct {
-	Host  string   `json:"host"`
-	URL   string   `json:"url"`
-	Hosts []string `json:"hosts,omitempty"`
+	Host      string   `json:"host"`
+	URL       string   `json:"url"`
+	Hosts     []string `json:"hosts,omitempty"`
+	Sandbox   bool     `json:"sandbox,omitempty"`
+	ExpiresIn int64    `json:"expiresIn,omitempty"`
 }
 
 // statsMsg is the live view of one tunnel. Up counts request bytes from the
@@ -106,6 +109,8 @@ type statsMsg struct {
 	Allowed     uint64 `json:"allowed,omitempty"`
 	MaxRequests uint64 `json:"maxRequests,omitempty"`
 	MaxBytes    int64  `json:"maxBytes,omitempty"`
+	OneWay      bool   `json:"oneWay,omitempty"`
+	Sandbox     bool   `json:"sandbox,omitempty"`
 }
 
 func encodeFrame(typ byte, stream uint32, payload []byte) []byte {

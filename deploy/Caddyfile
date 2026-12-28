@@ -1,6 +1,9 @@
 # Caddy in front of imok. One wildcard certificate for every tunnel name.
 # Needs the Caddy build with the Cloudflare DNS module and CF_API_TOKEN set
 # (permissions: Zone:Zone:Read and Zone:DNS:Edit for example.com).
+#
+# Caddy sets X-Forwarded-For to the visitor IP by default (no trusted_proxies),
+# which is what imok's per-IP rate limit reads. Keep it that way.
 *.example.com {
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}
@@ -9,3 +12,9 @@
 		reverse_proxy 172.18.0.1:8088
 	}
 }
+
+# The control host is reachable through the same wildcard above as
+# hub.example.com (the server treats --control-host as control-only).
+# If you use on-demand TLS for custom domains, the ask URL must send the
+# admin token, e.g. in a global "on_demand_tls { ask https://hub.example.com/_ask }"
+# block served by a proxy that adds: header_up Authorization "Bearer <admin token>".

@@ -39,8 +39,10 @@ type reporter struct {
 	leftW      int
 	rightCol   int // 1-based column where the right column starts
 
-	ask    *askMsg   // visitor request waiting for the owner's answer
-	lastSm *statsMsg // newest snapshot, so a redraw keeps the meter
+	ask     *askMsg   // visitor request waiting for the owner's answer
+	lastSm  *statsMsg // newest snapshot, so a redraw keeps the meter
+	sandbox bool      // anonymous sandbox tunnel (no token)
+	oneWay  bool      // one-way diode tunnel
 }
 
 const (
@@ -126,11 +128,12 @@ func (r *reporter) clearPending() {
 	r.pendingMu.Unlock()
 }
 
-func (r *reporter) Ready(url, local string) {
+func (r *reporter) Ready(url, local string, sandbox, oneWay bool) {
 	r.clearPending()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.url, r.local = url, local
+	r.sandbox, r.oneWay = sandbox, oneWay
 	r.lastSig = ""
 	r.lines = 0
 	r.ask = nil
@@ -188,6 +191,12 @@ func (r *reporter) Stop() {
 func statsHead(sm statsMsg) string {
 	head := fmt.Sprintf("req %d  active %d  2xx %d  3xx %d  4xx %d  5xx %d  down %s  up %s",
 		sm.Total, sm.Active, sm.S2xx, sm.S3xx, sm.S4xx, sm.S5xx, fmtBytes(sm.Down), fmtBytes(sm.Up))
+	if sm.OneWay {
+		head += "  diode one-way"
+	}
+	if sm.Sandbox {
+		head += "  sandbox mode (15m / 50 req)"
+	}
 	if m := meterLine(sm); m != "" {
 		head += "  " + m
 	}
@@ -195,6 +204,11 @@ func statsHead(sm statsMsg) string {
 		head += "  " + c
 	}
 	return head
+}
+
+// sandboxLine is the banner for anonymous tunnels (no token).
+func sandboxLine() string {
+	return "sandbox mode (15m / 50 req) · set IMOK_TOKEN for custom names and higher limits"
 }
 
 // accessName is the short access mode shown in the terminal.
@@ -311,6 +325,9 @@ func (r *reporter) planText(sm *statsMsg) string {
 // in Ready and is never touched again. Caller holds r.mu.
 func (r *reporter) drawSide(sm *statsMsg) {
 	logRows := r.H - 4
+	if r.sandbox {
+		logRows--
+	}
 	if logRows < 1 {
 		logRows = 1
 	}
@@ -323,6 +340,9 @@ func (r *reporter) drawSide(sm *statsMsg) {
 		plan = p + " · Ctrl+C to stop"
 	}
 	left = append(left, plan)
+	if r.sandbox {
+		left = append(left, sandboxLine())
+	}
 	if r.ask != nil {
 		left = append(left, askPrompt(r.ask))
 	} else {
@@ -360,6 +380,9 @@ func (r *reporter) drawSide(sm *statsMsg) {
 			fmt.Sprintf("down %s  up %s", fmtBytes(sm.Down), fmtBytes(sm.Up)),
 		}
 		right = append(right, "mode "+accessName(*sm))
+		if sm.OneWay || r.oneWay {
+			right = append(right, "diode one-way")
+		}
 		if m := meterLine(*sm); m != "" {
 			right = append(right, m)
 		}
@@ -395,6 +418,9 @@ func (r *reporter) drawOneColumn(sm statsMsg) {
 	lines := []string{"  " + statsHead(sm)}
 	if p := r.planText(&sm); p != "" {
 		lines = append(lines, "  "+p+" · Ctrl+C to stop")
+	}
+	if r.sandbox || sm.Sandbox {
+		lines = append(lines, "  "+sandboxLine())
 	}
 	if r.ask != nil {
 		lines = append(lines, "  "+askPrompt(r.ask))

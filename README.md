@@ -79,19 +79,21 @@ change the offer flags; Enter keeps the value in brackets:
 
 ```
 imok quick setup — Enter keeps the value in brackets
-  server wss://hub.botarena.fun/ws, token from IMOK_TOKEN, Ctrl+D cancels
+  server wss://hub.botarena.fun/ws, Ctrl+D cancels
+  token (blank = anonymous sandbox):
   local port [3000]: 9112
-  name (blank = random): myapp
+  name (blank = random; needs a token): myapp
   access: open or ask [open]: ask
+  one-way diode: discard app responses? yes or no [no]:
   price per request in credits (0 = free) [0]: 5
   budget in credits (0 = no limit) [0]: 100
   max requests (0 = no limit) [0]:
   max bytes, e.g. 10MB (0 = no limit) [0]:
 ```
 
-If `IMOK_TOKEN` is not set, the setup asks for the token first
-(`token (blank = none):`); the value goes to `--token`. With the env set, that
-line is skipped.
+If `IMOK_TOKEN` is not set, the setup asks for the token first. Leave it blank
+for the anonymous sandbox. A wrong token is refused (`server refused tunnel:
+invalid token`) and the client stops.
 
 `./imok` with no arguments and `./imok http` with no port both start this setup when
 stdin is a terminal. Ctrl+D cancels. With stdin as a pipe, both keep the old
@@ -103,11 +105,39 @@ imok http 3000 --name myapp             # https://myapp.botarena.fun
 imok http 3000 --domain app.example.com # custom domain (CNAME to the tunnel server first)
 ```
 
-Flags: `--server` (default `wss://hub.botarena.fun/ws`, or `IMOK_SERVER`), `--name`, `--domain`, `--token` (or `IMOK_TOKEN`), `--local-host` (default `127.0.0.1`).
+Flags: `--server` (default `wss://hub.botarena.fun/ws`, or `IMOK_SERVER`), `--name`, `--domain`, `--token` (or `IMOK_TOKEN`), `--local-host` (default `127.0.0.1`), `--one-way`.
+
+### Anonymous sandbox (no token)
+
+When the server has a token configured, a client with no token still works.
+It gets a limited sandbox tunnel:
+
+- random subdomain only (`--name` and `--domain` are refused with `custom names need a token`),
+- lifetime 15 minutes, 50 requests, 5 MB of traffic,
+- tighter flood limits: 2 requests/s per IP (burst 4), 8 open requests,
+- no credits: `--price` and `--budget` are ignored,
+- the terminal shows `sandbox mode (15m / 50 req) · set IMOK_TOKEN for custom names and higher limits`.
+
+With the token, the tunnel gets the server defaults (for example 1 hour on the
+public service, 5 requests/s per IP burst 10, 32 open requests).
+
+### One-way data diode (`--one-way`)
+
+`imok http 3000 --one-way` turns the tunnel into a one-way gate:
+
+- ask-first, budget and caps work as usual;
+- the visitor's request (headers and body) is forwarded to the local app;
+- the visitor gets `202 Accepted` at once with `{"status":"accepted","stream_id":N}`;
+- every byte the local app sends back is discarded on the server, so status
+  codes, headers, stack traces and secrets never reach the visitor;
+- the client also drains and discards the local app response, so the app does
+  not block;
+- request bytes count toward `--max-bytes` (no response bytes exist to count);
+- the terminal shows `diode one-way` in the right column.
 
 ### Permissioned and metered tunnels (the offer)
 
-The client can offer a tunnel that is not open to all. The server enforces the offer for every visitor request:
+The client can offer a tunnel that is not open to all. The server enforces the offer for every visitor request (plus the server's flood limits: rate per visitor IP and max open requests per tunnel):
 
 ```sh
 imok http 3000 --approve                          # ask-first access
@@ -143,10 +173,38 @@ The client reconnects by itself with backoff. Ctrl+C stops cleanly.
 | Request cap reached | `429` | `request limit reached: this tunnel sells N requests` |
 | Byte cap reached | `429` | `traffic limit reached: X of Y used` |
 | Request body bigger than 32 MB | `413` | `request body too large` |
+| Flood: too many requests per second from one IP | `429` | `rate limit exceeded, try again soon` |
+| Flood: too many open requests on this tunnel | `429` | `too many concurrent requests: this tunnel allows N at once` |
+| One-way diode, request allowed | `202` | JSON `{"status":"accepted","stream_id":N}` |
 | Tunnel write failed or local app unreachable | `502` | `tunnel offline` / `tunnel error: ...` |
 
 With ask-first, the budget and cap checks run before the owner is asked, so the
 owner is not bothered by a request that cannot be paid or served today.
+The flood limits run before the offer: every visitor request counts, refused or not.
+
+### Control host auth and flood limits
+
+The control host (`--control-host`, default `control.<base-domain>`; direct IP
+hits count too) serves `/ws`, `/`, `/requests.json` and `/_ask`.
+
+- `/ws` is the tunnel WebSocket; it checks the register token itself.
+- `/`, `/requests.json` and `/_ask` need the **admin token**: either
+  `Authorization: Bearer <admin token>` or HTTP Basic with the admin token as
+  the password (any user name, for example `curl -u admin:<admin token>`).
+  Without it the answer is `401` with `WWW-Authenticate: Basic`.
+- The inspector page works with Basic auth: the browser asks once and the page
+  keeps sending the login with its `/requests.json` fetch.
+- The admin token is `--admin-token` (or `IMOK_ADMIN_TOKEN`), with fallback to
+  `--token`. If both are empty (local dev), the control host is open and the
+  server logs a warning.
+
+Server flood flags:
+
+- `--rate-limit N` (default 5, 0 = off) and `--rate-burst N` (default 10):
+  token bucket per visitor IP and per tunnel. The visitor IP is the first
+  `X-Forwarded-For` entry (Caddy sets it to the real visitor) or `RemoteAddr`.
+- `--max-concurrent N` (default 32, 0 = off): open visitor requests per tunnel.
+- Sandbox tunnels ignore these values and use 2/s burst 4 and 8 open requests.
 
 Response headers added by the server:
 - `X-Imok-Cost: N`: credits charged for this request (only when N > 0).
@@ -162,20 +220,69 @@ visitor request, `data` chunks both ways, and `close`.
 
 | Type | Dir | Payload (stream 0 unless noted) |
 |---|---|---|
-| `R` frameRegister | client → server | JSON `{name, domain, token, policy{access, price, budget, maxRequests, maxBytes}}` |
-| `A` frameAccepted | server → client | JSON `{host, url, hosts}` |
+| `R` frameRegister | client → server | JSON `{name, domain, token, policy{access, price, budget, maxRequests, maxBytes, oneWay}}` |
+| `A` frameAccepted | server → client | JSON `{host, url, hosts, sandbox, expiresIn}` |
 | `E` frameError | server → client | text, e.g. `invalid token`, `session limit reached: ...` |
 | `N` frameNew | server → client | none; open a stream to the local port |
 | `D` frameData | both | raw bytes (chunks up to 32 KB) |
 | `C` frameClose | both | none; close a stream |
 | `S` frameStatsReq | client → server | none; ask for stats once per second |
-| `T` frameStats | server → client | JSON `statsMsg`: counters, recent log, expiresIn, access, price, budget, spent, allowed, maxRequests, maxBytes |
+| `T` frameStats | server → client | JSON `statsMsg`: counters, recent log, expiresIn, access, price, budget, spent, allowed, maxRequests, maxBytes, oneWay, sandbox |
 | `Q` frameAsk | server → client | JSON `askMsg{id, method, path, ip, price}`; a visitor waits for the owner |
 | `K` frameDecision | client → server | JSON `decisionMsg{id, allow, always}`; owner's answer (`always` opens the tunnel for the session) |
 | `q` frameAskDone | server → client | JSON `askDoneMsg{id, result}`; result is `approved`, `denied`, `timeout` or `allowed-all` |
 
 The server keeps only counters and the last 20 requests per tunnel (last 200
 for the inspector). It does not store request or response bodies.
+
+### Embed in Go (`pkg/imok`)
+
+The client tunnel, stream forwarding, policy and ask callbacks live in the
+importable package `imok/pkg/imok`. It has no terminal or CLI dependencies
+(only `coder/websocket` and the standard library). The CLI itself uses it.
+
+```go
+import "imok/pkg/imok"
+
+t, err := imok.Listen(ctx, imok.Config{
+	LocalAddr:   "127.0.0.1:3000",
+	OneWay:      true,
+	MaxRequests: 20,
+	OnAsk:       func(req imok.AskEvent) bool { return true },
+})
+if err != nil { return err }
+defer t.Close()
+fmt.Println("public URL:", t.URL)
+```
+
+`Listen` returns after the server accepts the tunnel, so `t.URL` is live.
+Config fields: `LocalAddr`, `ServerURL`, `Token`, `Name`, `Domain`, `Access`,
+`OneWay`, `Price`, `Budget`, `MaxRequests`, `MaxBytes`, `OnAsk`,
+`OnAskAlways` (also returns `always`, for allow-all), `OnAskDone`, `OnStats`,
+`Logger`. Tunnel fields and methods: `URL`, `Host`, `Hosts`, `Sandbox`,
+`OneWay`, `Close()`, `Done()`, `Err()`, `Requests()` (recent request
+metadata). Errors: `imok.ErrSessionLimit` (time ran out; do not reconnect) and
+`imok.ErrRefused` (bad token, name taken or reserved, custom name without a
+token; do not retry).
+
+### MCP server for AI agents (`imok mcp`)
+
+`imok mcp` speaks MCP (Model Context Protocol) JSON-RPC 2.0 over stdio, one
+message per line. No extra binary or library is needed. Point Claude Code,
+Cursor or another agent at the `imok mcp` command; the connection settings come
+from `IMOK_SERVER` (default `wss://hub.botarena.fun/ws`) and `IMOK_TOKEN`.
+
+Tools:
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `open_tunnel` | `port` (required), `ttl` (default `10m`), `one_way` (default `true`), `name`, `token` | Starts an ephemeral tunnel to `127.0.0.1:<port>`; the tunnel closes by itself when the TTL ends. Returns the public URL. One tunnel at a time. |
+| `list_requests` | none | Recent request metadata as JSON: `time`, `method`, `path`, `status`. No headers, bodies or IPs. |
+| `close_tunnel` | none | Stops the open tunnel now. |
+
+Only `open_tunnel` needs the `port`. Without a token the tunnel uses the
+anonymous sandbox. `initialize`, `ping`, `tools/list`, `tools/call` and
+notifications are handled.
 
 What is not built yet: x402 payments. The `402` refusal is plain text and carries
 no x402 `PAYMENT-REQUIRED` header; the server does not accept `PAYMENT-SIGNATURE`
@@ -193,16 +300,26 @@ of every request and already knows the price.
 python3 -m http.server 9111
 
 # terminal 2
-./imok server --listen 127.0.0.1:8088 --public-scheme http
+./imok server --listen 127.0.0.1:8088 --public-scheme http --token testtoken --admin-token admin123
 
-# terminal 3
-./imok http 9111 --name demo1 --server ws://127.0.0.1:8088/ws
+# terminal 3: a named tunnel (token)
+./imok http 9111 --name demo1 --server ws://127.0.0.1:8088/ws --token testtoken
 
 # terminal 4 (Host header stands in for DNS)
 curl -H 'Host: demo1.botarena.fun' http://127.0.0.1:8088/
 
-# inspector
-curl -H 'Host: hub.botarena.fun' http://127.0.0.1:8088/requests.json
+# inspector: admin token required (Bearer or Basic)
+curl -H 'Host: control.botarena.fun' -H 'Authorization: Bearer admin123' http://127.0.0.1:8088/requests.json
+curl -u admin:admin123 -H 'Host: control.botarena.fun' http://127.0.0.1:8088/
+
+# anonymous sandbox: no token, random name, 15m / 50 req / 5 MB
+IMOK_SERVER=ws://127.0.0.1:8088/ws ./imok http 9111
+
+# one-way diode with the token
+./imok http 9111 --name diode1 --one-way --server ws://127.0.0.1:8088/ws --token testtoken
+
+# tests
+go test ./...
 ```
 
 ## Install your own copy (self-host)
@@ -324,25 +441,33 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 
 | Path | What |
 |---|---|
-| `main.go` | flags, client loop, server main, interactive quick setup |
-| `server.go` | tunnel registry, HTTP proxy, offer policy (ask, credits, caps), inspector |
-| `protocol.go` | frame types and JSON messages |
+| `main.go` | CLI flags, quick setup, `imok server`, `imok mcp` entry, usage |
+| `client.go` | CLI glue: reconnect loop and the SDK callbacks |
+| `server.go` | tunnel registry, HTTP proxy, offer policy (ask, credits, caps, diode), sandbox, flood limits, inspector |
+| `limiter.go` | per-IP token bucket and visitor IP lookup |
+| `protocol.go` | frame types and JSON messages (server side) |
 | `stream.go` | queued reader for one stream |
-| `cli.go` | terminal layout: QR, log, stats, meter, ask prompt |
-| `approve.go` | owner answers from stdin, ask queue |
+| `cli.go` | terminal layout: QR, log, stats, meter, diode line, sandbox banner, ask prompt |
+| `approve.go` | owner answers from stdin (y / a / n) |
+| `mcp.go` | `imok mcp`: MCP JSON-RPC 2.0 over stdio (3 tools) |
+| `pkg/imok/` | embeddable Go SDK (`Listen`, `Config`, `Tunnel`); no terminal deps |
+| `server_test.go`, `sdk_mcp_test.go` | tests: auth, rate limit, concurrency, diode, sandbox, SDK, MCP |
 | `deploy/` | systemd unit and Caddyfile templates (placeholders only) |
 | `skills/imok-tunnel/SKILL.md` | agent skill: download, configure, recipes |
 | `README.md` | this file |
+| `AUDIT.md` | current state, workflows, tests, gaps for audit |
 
 ## Security notes / roadmap
 
-- A shared token now protects the WebSocket: clients must send `--token` (or `IMOK_TOKEN`). It is one token for all users; replace it with per-user tokens later.
-- Each tunnel session is closed after `--max-lifetime` (free plan: 1 hour). A new tunnel gets a new session.
+- The shared token (`--token` / `IMOK_TOKEN`) gives full tunnels. Clients without a token get the anonymous sandbox: random name, 15m, 50 requests, 5 MB, tighter flood limits. A wrong token is refused. One token for all users; add per-user tokens later.
+- The control host (`/`, `/requests.json`, `/_ask`) needs the admin token (`--admin-token` / `IMOK_ADMIN_TOKEN`, fallback `--token`). Empty token leaves it open (local dev only).
+- Flood limits: per visitor IP per tunnel (`--rate-limit`, `--rate-burst`, default 5/s burst 10) and open requests per tunnel (`--max-concurrent`, default 32). Refused requests count toward the rate limit.
+- Each tunnel session is closed after `--max-lifetime` (free plan: 1 hour; sandbox: 15 minutes). A new tunnel gets a new session.
 - Offer flags are enforced on the server, so a visitor cannot skip them. `--approve` uses the client's terminal as the answer channel; the visitor sees only `403` until the owner answers. The approval answer channel is the tunnel owner's client, not a browser page; add SSO and an approval page later.
 - Credits (`--price`, `--budget`) are a counter only. No payment provider, no persistent balance yet.
-- The inspector (`hub.botarena.fun`) and `/requests.json` are still public. Add a login before real use.
-- Names are first-come while no tunnel with that name is online. Add scoped API tokens (hashed at rest) and TXT ownership checks for reserved names and custom domains.
+- Names are first-come while no tunnel with that name is online. The shared token can claim any free name; add per-user tokens tied to vanity domains (a token store and admin API are planned).
 - Custom domains are accepted when DNS already points at the VPS and the client registered the host; add TXT verification for stricter ownership.
-- Caps are totals per tunnel session (`--max-requests`, `--max-bytes`). Add per-second rate limits, per-IP limits and connection caps.
+- Caps are totals per tunnel session (`--max-requests`, `--max-bytes`). Flood limits are in memory per server process and reset on restart.
+- One-way diode (`--one-way`): the server drops all local app responses; the visitor gets `202` at once. The client also stops reading responses back, but a modified client cannot make the server forward them.
 - HTTP/1.1 per request stream (one local connection per request); add WebSocket upgrade passthrough, keep-alive multiplexing, and raw TCP/UDP listeners.
 - Single VPS is a single point of failure; add a health-checked second edge and anycast/GeoDNS later.
