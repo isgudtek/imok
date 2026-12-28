@@ -1,0 +1,16 @@
+[Unit]
+Description=imok tunnel server
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace with your own shared token. Clients must pass the same value.
+Environment=IMOK_TOKEN=replace-with-your-token
+ExecStart=/opt/imok/imok-server server --listen 172.18.0.1:8088 --base-domain example.com --control-host hub.example.com --public-scheme https --max-lifetime 1h
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -103,29 +103,10 @@ curl -H 'Host: hub.botarena.fun' http://127.0.0.1:8088/requests.json
 
 1. Build for Linux: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o imok-server .`
 2. Copy the binary to `/root/imok-tunnel/imok-server`.
-3. Run it as `imok-tunnel.service` on `172.18.0.1:8088` (Docker bridge gateway, reachable by Caddy, not public).
-4. Caddyfile:
+3. Run it as `imok-tunnel.service` on `172.18.0.1:8088` (Docker bridge gateway, reachable by Caddy, not public). Template: `deploy/imok-tunnel.service`. Replace `example.com` with your domain and set your own `IMOK_TOKEN`.
+4. Caddyfile: `deploy/Caddyfile` (wildcard block). Replace `example.com` with your domain.
 
-```
-*.botarena.fun {
-	tls {
-		dns cloudflare {env.CF_API_TOKEN}
-	}
-	@legacy host demo.botarena.fun teddy.botarena.fun bratsche.botarena.fun
-	handle @legacy {
-		reverse_proxy sish:8080 {
-			header_up Host {host}
-			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
-		}
-	}
-	handle {
-		reverse_proxy 172.18.0.1:8088
-	}
-}
-```
-
-Keep the `@legacy` block only while the old sish tunnels are still in use. Do not keep a separate `demo.botarena.fun, teddy...` site block next to the wildcard: Caddy then fails TLS for those names.
+Do not add a separate site block for single tunnel names next to the wildcard: Caddy then fails TLS for those names.
 
 5. DNS: one record `*` type `A` to the VPS IP. It may be Proxied (orange cloud); the wildcard certificate also covers the origin hop. Explicit records for `demo`, `teddy`, `bratsche` stay in front and keep using sish.
 6. Cloudflare API token in `/root/frp-tunnel/.env` as `CF_API_TOKEN`: permissions `Zone:Zone:Read` and `Zone:DNS:Edit` for `botarena.fun`. Use the `slothcroissant/caddy-cloudflaredns` image. After changing `.env`, run `docker compose up -d --force-recreate caddy`.

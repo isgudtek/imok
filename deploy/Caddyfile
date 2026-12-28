@@ -1,0 +1,11 @@
+# Caddy in front of imok. One wildcard certificate for every tunnel name.
+# Needs the Caddy build with the Cloudflare DNS module and CF_API_TOKEN set
+# (permissions: Zone:Zone:Read and Zone:DNS:Edit for example.com).
+*.example.com {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	handle {
+		reverse_proxy 172.18.0.1:8088
+	}
+}
