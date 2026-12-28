@@ -94,6 +94,11 @@ type tunnel struct {
 	tasks    map[uint64]chan decisionMsg
 	askSeq   atomic.Uint64
 
+	// Policy locks and audit data for this session.
+	token           string
+	tokenLabel      string
+	lifetimeCeiling time.Duration
+
 	// Limits that depend on the tier (anonymous sandbox or token).
 	sandbox       bool
 	rateLimit     float64
@@ -124,6 +129,13 @@ type Server struct {
 	maxConcurrent int
 	limiter       *ipLimiter
 
+	// Shop token store (nil = legacy single-token mode), anonymous sandbox
+	// creations per hour, and the optional compliance audit log.
+	tokens         *tokenStore
+	sandboxPerHour int
+	sandboxLimiter *countLimiter
+	audit          *auditLogger
+
 	mu       sync.Mutex
 	tunnels  map[string]*tunnel
 	sessions map[*tunnel]struct{}
@@ -143,18 +155,20 @@ func NewServer(baseDomain, controlHost, publicScheme, token string, logger *log.
 		publicScheme = "https"
 	}
 	return &Server{
-		baseDomain:    strings.ToLower(baseDomain),
-		controlHost:   strings.ToLower(controlHost),
-		publicScheme:  publicScheme,
-		token:         token,
-		adminToken:    token,
-		logger:        logger,
-		rateLimit:     5,
-		rateBurst:     10,
-		maxConcurrent: 32,
-		limiter:       newIPLimiter(),
-		tunnels:       map[string]*tunnel{},
-		sessions:      map[*tunnel]struct{}{},
+		baseDomain:     strings.ToLower(baseDomain),
+		controlHost:    strings.ToLower(controlHost),
+		publicScheme:   publicScheme,
+		token:          token,
+		adminToken:     token,
+		logger:         logger,
+		rateLimit:      5,
+		rateBurst:      10,
+		maxConcurrent:  32,
+		limiter:        newIPLimiter(),
+		sandboxPerHour: 5,
+		sandboxLimiter: newCountLimiter(),
+		tunnels:        map[string]*tunnel{},
+		sessions:       map[*tunnel]struct{}{},
 	}
 }
 
@@ -189,9 +203,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handleAsk(w, r)
 		case "/requests.json":
 			s.handleRequestsJSON(w, r)
+		case "/api/tokens":
+			s.handleTokens(w, r)
 		case "/":
 			s.handleInspector(w, r)
 		default:
+			if strings.HasPrefix(r.URL.Path, "/api/tokens/") {
+				s.handleTokenByValue(w, r)
+				return
+			}
 			http.NotFound(w, r)
 		}
 		return
@@ -352,32 +372,109 @@ func randomName() string {
 	return string(b)
 }
 
-func (s *Server) registerTunnel(t *tunnel, rm *registerMsg) (hosts []string, primary string, err error) {
-	// Token check. With a configured token, a missing token means anonymous
-	// sandbox access. A wrong token is always refused.
-	anonymous := false
-	if s.token != "" {
-		if rm.Token == "" {
-			anonymous = true
-		} else if rm.Token != s.token {
-			return nil, "", errors.New("invalid token")
+// registerGrant is the result of register authentication: who claims the
+// tunnel and which limits apply.
+type registerGrant struct {
+	anonymous bool // sandbox: no token
+	rec       *tokenRecord
+	label     string // audit label: sandbox, token label, or shared
+	token     string // raw token for revocation (empty for sandbox)
+}
+
+func (s *Server) authConfigured() bool { return s.tokens != nil || s.token != "" }
+
+// authRegister checks the register token. A missing token on a protected
+// server means anonymous sandbox; a bad token is always refused. A token from
+// the store wins over the legacy shared --token.
+func (s *Server) authRegister(rm *registerMsg) (registerGrant, error) {
+	if !s.authConfigured() {
+		// Nothing configured: local dev, all tunnels behave as before.
+		return registerGrant{label: auditLabelShared}, nil
+	}
+	if rm.Token == "" {
+		return registerGrant{anonymous: true, label: auditLabelSandbox}, nil
+	}
+	if s.tokens != nil {
+		if rec := s.tokens.lookup(rm.Token); rec != nil {
+			label := rec.Label
+			if label == "" {
+				label = "token"
+			}
+			return registerGrant{rec: rec, label: label, token: rm.Token}, nil
 		}
 	}
-	if anonymous {
+	if s.token != "" && subtle.ConstantTimeCompare([]byte(rm.Token), []byte(s.token)) == 1 {
+		return registerGrant{label: auditLabelShared, token: rm.Token}, nil
+	}
+	return registerGrant{}, errors.New("invalid token")
+}
+
+func (s *Server) registerTunnel(t *tunnel, rm *registerMsg, g registerGrant) (hosts []string, primary string, err error) {
+	if g.anonymous {
 		if rm.Name != "" || rm.Domain != "" {
 			return nil, "", errors.New("custom names need a token (set IMOK_TOKEN)")
 		}
 	}
 
+	// Vanity locks for sold tokens: allowed_names / allowed_domains.
+	if g.rec != nil {
+		allowedNames := map[string]bool{}
+		for _, n := range g.rec.AllowedNames {
+			allowedNames[strings.ToLower(n)] = true
+		}
+		allowedDomains := map[string]bool{}
+		for _, d := range g.rec.AllowedDomains {
+			allowedDomains[normalizeDomain(d)] = true
+		}
+		restricted := len(allowedNames) > 0 || len(allowedDomains) > 0
+
+		if len(allowedNames) > 0 {
+			if rm.Name == "" {
+				if len(allowedNames) != 1 {
+					return nil, "", errors.New("name required for this token")
+				}
+				for n := range allowedNames {
+					rm.Name = n
+				}
+			} else {
+				n := normalizeHost(rm.Name)
+				n = strings.TrimSuffix(n, "."+s.baseDomain)
+				if !allowedNames[n] {
+					return nil, "", errors.New("token not authorized for this subdomain")
+				}
+				rm.Name = n
+			}
+		}
+		if len(allowedDomains) > 0 {
+			if rm.Domain == "" {
+				if len(allowedNames) == 0 && len(allowedDomains) == 1 {
+					for d := range allowedDomains {
+						rm.Domain = d
+					}
+				} else if len(allowedNames) == 0 {
+					return nil, "", errors.New("domain required for this token")
+				}
+			} else {
+				d := normalizeDomain(rm.Domain)
+				if !allowedDomains[d] {
+					return nil, "", errors.New("token not authorized for this domain")
+				}
+				rm.Domain = d
+			}
+		} else if restricted && rm.Domain != "" {
+			return nil, "", errors.New("token not authorized for this domain")
+		}
+	}
+
 	var wanted []string
-	if !anonymous && rm.Domain != "" {
+	if !g.anonymous && rm.Domain != "" {
 		d := normalizeHost(rm.Domain)
 		if !validDomain(d) || d == s.baseDomain || s.isControlHost(d) {
 			return nil, "", fmt.Errorf("invalid domain: %s", rm.Domain)
 		}
 		wanted = append(wanted, d)
 	}
-	if !anonymous && rm.Name != "" {
+	if !g.anonymous && rm.Name != "" {
 		n := normalizeHost(rm.Name)
 		n = strings.TrimSuffix(n, "."+s.baseDomain)
 		if !validLabel(n) {
@@ -420,7 +517,9 @@ func (s *Server) registerTunnel(t *tunnel, rm *registerMsg) (hosts []string, pri
 		s.tunnels[h] = t
 		hosts = append(hosts, h)
 	}
-	t.sandbox = anonymous
+	t.sandbox = g.anonymous
+	t.token = g.token
+	t.tokenLabel = g.label
 	s.sessions[t] = struct{}{}
 	return hosts, hosts[0], nil
 }
@@ -515,13 +614,40 @@ func (t *tunnel) setPolicy(p policyMsg) {
 }
 
 // sessionLimit is how long this tunnel may live: the server limit for token
-// tunnels, and at most 15 minutes for anonymous sandbox tunnels.
+// tunnels, at most the token record's ceiling, and at most 15 minutes for
+// anonymous sandbox tunnels.
 func (s *Server) sessionLimit(t *tunnel) time.Duration {
 	limit := s.maxLifetime
 	if t.sandbox && (limit == 0 || limit > sandboxLifetime) {
 		limit = sandboxLifetime
 	}
+	if t.lifetimeCeiling > 0 && (limit == 0 || t.lifetimeCeiling < limit) {
+		limit = t.lifetimeCeiling
+	}
 	return limit
+}
+
+// applyGrant enforces a token record's policy locks and ceilings on the
+// tunnel: force_one_way / force_approve cannot be overridden by the client,
+// and max_requests / max_bytes may only lower what the client asked for.
+func (t *tunnel) applyGrant(rec *tokenRecord) {
+	if rec == nil {
+		return
+	}
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	if rec.ForceOneWay {
+		t.oneWay = true
+	}
+	if rec.ForceApprove {
+		t.access = "ask"
+	}
+	if rec.MaxRequests > 0 && (t.maxReqs == 0 || t.maxReqs > rec.MaxRequests) {
+		t.maxReqs = rec.MaxRequests
+	}
+	if rec.MaxBytes > 0 && (t.maxBytes == 0 || t.maxBytes > rec.MaxBytes) {
+		t.maxBytes = rec.MaxBytes
+	}
 }
 
 // oneWay reports whether the tunnel discards everything the local app sends
@@ -533,16 +659,17 @@ func (t *tunnel) isOneWay() bool {
 }
 
 // askOwner sends one pending request to the client and waits for the owner's
-// answer. It returns (0, "") when the request may go on, or an HTTP status and
-// a message for the visitor.
-func (t *tunnel) askOwner(ctx context.Context, r *http.Request) (int, string) {
+// answer. It returns (0, "", "") when the request may go on, or an HTTP status,
+// a message for the visitor and the audit decision. An empty decision with
+// status 0 means the tunnel was already open (allow-all), no ask was made.
+func (t *tunnel) askOwner(ctx context.Context, r *http.Request) (int, string, string) {
 	id := t.askSeq.Add(1)
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ip := clientIP(r)
 	t.policyMu.Lock()
 	if t.access != "ask" {
 		// The owner pressed allow-all: this request goes through.
 		t.policyMu.Unlock()
-		return 0, ""
+		return 0, "", ""
 	}
 	ch := make(chan decisionMsg, 1)
 	if t.tasks == nil {
@@ -555,26 +682,26 @@ func (t *tunnel) askOwner(ctx context.Context, r *http.Request) (int, string) {
 	payload, _ := json.Marshal(askMsg{ID: id, Method: r.Method, Path: r.URL.RequestURI(), IP: ip, Price: price})
 	if err := t.send(ctx, frameAsk, 0, payload); err != nil {
 		t.dropAsk(id)
-		return http.StatusBadGateway, "tunnel offline"
+		return http.StatusBadGateway, "tunnel offline", auditDecisionDeny
 	}
 	timer := time.NewTimer(askTimeout)
 	defer timer.Stop()
 	select {
 	case dec := <-ch:
 		if !dec.Allow {
-			return http.StatusForbidden, "access denied by the owner"
+			return http.StatusForbidden, "access denied by the owner", auditDecisionDeny
 		}
-		return 0, ""
+		return 0, "", auditDecisionAllow
 	case <-timer.C:
 		t.dropAsk(id)
 		t.notifyAskDone(id, "timeout")
-		return http.StatusForbidden, "access request timed out: the owner did not answer"
+		return http.StatusForbidden, "access request timed out: the owner did not answer", auditDecisionTime
 	case <-r.Context().Done():
 		t.dropAsk(id)
-		return http.StatusRequestTimeout, "client went away"
+		return http.StatusRequestTimeout, "client went away", auditDecisionDeny
 	case <-t.done:
 		t.dropAsk(id)
-		return http.StatusBadGateway, "tunnel closed"
+		return http.StatusBadGateway, "tunnel closed", auditDecisionDeny
 	}
 }
 
@@ -624,47 +751,89 @@ func (t *tunnel) resolveAsk(dm decisionMsg) {
 	}
 }
 
-// admit applies the tunnel offer to one visitor request. It returns (0, "")
-// when the request may go on; then it has charged the price and counted the
-// request. Otherwise it returns the HTTP status and message for the visitor.
-func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int, string) {
+// admit applies the tunnel offer to one visitor request. It returns
+// (0, "", decision) when the request may go on; then it has charged the price
+// and counted the request. Otherwise it returns the HTTP status, the message
+// for the visitor and the audit decision.
+func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int, string, string) {
 	t.policyMu.Lock()
 	askMode := t.access == "ask"
-	status, msg := t.checkLocked()
+	status, msg, decision := t.checkLocked()
 	t.policyMu.Unlock()
 	if status != 0 {
 		// Do not bother the owner with a request that cannot be paid or served.
-		return status, msg
+		return status, msg, decision
 	}
+	decision = auditDecisionOpen
 	if askMode {
-		if status, msg := t.askOwner(ctx, r); status != 0 {
-			return status, msg
+		status, msg, d := t.askOwner(ctx, r)
+		if status != 0 {
+			return status, msg, d
+		}
+		if d != "" {
+			decision = d
 		}
 	}
 	t.policyMu.Lock()
 	defer t.policyMu.Unlock()
-	if status, msg := t.checkLocked(); status != 0 {
-		return status, msg
+	if status, msg, d := t.checkLocked(); status != 0 {
+		return status, msg, d
 	}
 	t.allowed++
 	t.spent += t.price
 	entry.Cost = t.price
-	return 0, ""
+	return 0, "", decision
 }
 
 // checkLocked returns a refusal when the budget or a cap is used up. Caller
 // holds policyMu.
-func (t *tunnel) checkLocked() (int, string) {
+func (t *tunnel) checkLocked() (int, string, string) {
 	if t.maxReqs > 0 && t.allowed >= t.maxReqs {
-		return http.StatusTooManyRequests, fmt.Sprintf("request limit reached: this tunnel sells %d requests", t.maxReqs)
+		return http.StatusTooManyRequests, fmt.Sprintf("request limit reached: this tunnel sells %d requests", t.maxReqs), auditDecisionRate
 	}
 	if t.maxBytes > 0 && t.down.Load() >= t.maxBytes {
-		return http.StatusTooManyRequests, fmt.Sprintf("traffic limit reached: %s of %s used", fmtBytes(t.down.Load()), fmtBytes(t.maxBytes))
+		return http.StatusTooManyRequests, fmt.Sprintf("traffic limit reached: %s of %s used", fmtBytes(t.down.Load()), fmtBytes(t.maxBytes)), auditDecisionRate
 	}
 	if t.budget > 0 && t.spent+t.price > t.budget {
-		return http.StatusPaymentRequired, fmt.Sprintf("payment required: %d credits left, this request costs %d credits", t.budget-t.spent, t.price)
+		return http.StatusPaymentRequired, fmt.Sprintf("payment required: %d credits left, this request costs %d credits", t.budget-t.spent, t.price), auditDecisionFunds
 	}
-	return 0, ""
+	return 0, "", ""
+}
+
+// auditRequest appends one compliance event for a visitor request.
+func (t *tunnel) auditRequest(r *http.Request, host, event string, status int, decision string, cost, bytesIn, bytesOut int64) {
+	a := t.server.audit
+	if a == nil {
+		return
+	}
+	a.log(auditEvent{
+		Event:      event,
+		TunnelHost: host,
+		TokenLabel: t.tokenLabel,
+		VisitorIP:  clientIP(r),
+		Method:     r.Method,
+		Path:       r.URL.RequestURI(),
+		Status:     status,
+		OneWay:     t.isOneWay(),
+		Decision:   decision,
+		Cost:       cost,
+		BytesIn:    bytesIn,
+		BytesOut:   bytesOut,
+	})
+}
+
+// deny logs, refuses and audits one visitor request.
+func (t *tunnel) deny(w http.ResponseWriter, r *http.Request, host string, entry *reqLog, start time.Time, status int, msg, decision string) {
+	t.finishLog(*entry, start, status, 0)
+	writeRefusal(w, status, msg)
+	t.auditRequest(r, host, auditRequestDeny, status, decision, 0, 0, 0)
+}
+
+// sandboxAllow takes one anonymous sandbox creation slot for ip. It reports
+// false when the hourly per-IP limit (--sandbox-per-hour) is used up.
+func (s *Server) sandboxAllow(ip string) bool {
+	_, ok := s.sandboxLimiter.allow(ip, s.sandboxPerHour, time.Hour)
+	return ok
 }
 
 // writeRefusal answers a visitor whose request the policy did not admit.
@@ -701,7 +870,9 @@ func (t *tunnel) sendData(stream uint32, data []byte) error {
 }
 
 func (t *tunnel) closeAll() {
-	t.closed.Store(true)
+	if !t.closed.CompareAndSwap(false, true) {
+		return
+	}
 	close(t.done)
 	t.streamsMu.Lock()
 	for _, sr := range t.streams {
@@ -734,6 +905,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn.CloseNow()
 		t.closeAll()
 		if registered {
+			host := ""
+			if len(t.hosts) > 0 {
+				host = t.hosts[0]
+			}
+			s.audit.log(auditEvent{Event: auditTunnelClose, TunnelHost: host, TokenLabel: t.tokenLabel, OneWay: t.isOneWay(), Decision: auditDecisionOpen})
 			s.unregisterTunnel(t)
 			s.logger.Printf("tunnel closed: %s", strings.Join(t.hosts, ", "))
 		}
@@ -781,7 +957,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				t.send(context.Background(), frameError, 0, []byte("bad register message"))
 				continue
 			}
-			hosts, primary, err := s.registerTunnel(t, &rm)
+			g, err := s.authRegister(&rm)
+			if err != nil {
+				t.send(context.Background(), frameError, 0, []byte(err.Error()))
+				conn.Close(websocket.StatusPolicyViolation, "register failed")
+				return
+			}
+			if g.anonymous && !s.sandboxAllow(clientIP(r)) {
+				t.send(context.Background(), frameError, 0, []byte("sandbox rate limit exceeded: set IMOK_TOKEN for unlimited tunnels"))
+				conn.Close(websocket.StatusPolicyViolation, "sandbox rate limit exceeded")
+				return
+			}
+			hosts, primary, err := s.registerTunnel(t, &rm, g)
 			if err != nil {
 				t.send(context.Background(), frameError, 0, []byte(err.Error()))
 				conn.Close(websocket.StatusPolicyViolation, "register failed")
@@ -794,6 +981,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				t.name = strings.SplitN(primary, ".", 2)[0]
 			}
 			t.setPolicy(rm.Policy)
+			t.applyGrant(g.rec)
+			t.lifetimeCeiling = g.rec.tokenLifetime()
 			registered = true
 			limit := s.sessionLimit(t)
 			var expiresIn int64
@@ -805,7 +994,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if err := t.send(context.Background(), frameAccepted, 0, acc); err != nil {
 				return
 			}
-			s.logger.Printf("tunnel open: %s (sandbox=%v)", strings.Join(hosts, ", "), t.sandbox)
+			s.logger.Printf("tunnel open: %s (sandbox=%v, label=%q)", strings.Join(hosts, ", "), t.sandbox, g.label)
+			s.audit.log(auditEvent{Event: auditTunnelOpen, TunnelHost: primary, TokenLabel: g.label, OneWay: t.isOneWay(), Decision: auditDecisionOpen})
 			if limit > 0 {
 				go func() {
 					timer := time.NewTimer(limit)
@@ -902,33 +1092,32 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 
 	// Flood guards: concurrent streams per tunnel, then rate per visitor IP.
 	if t.maxConcurrent > 0 && int(t.active.Load()) > t.maxConcurrent {
-		t.finishLog(entry, start, http.StatusTooManyRequests, 0)
-		writeRefusal(w, http.StatusTooManyRequests, fmt.Sprintf("too many concurrent requests: this tunnel allows %d at once", t.maxConcurrent))
+		t.deny(w, r, host, &entry, start, http.StatusTooManyRequests, fmt.Sprintf("too many concurrent requests: this tunnel allows %d at once", t.maxConcurrent), auditDecisionRate)
 		return
 	}
 	if !t.server.limiter.allow(host+"|"+clientIP(r), t.rateLimit, t.rateBurst) {
-		t.finishLog(entry, start, http.StatusTooManyRequests, 0)
-		writeRefusal(w, http.StatusTooManyRequests, "rate limit exceeded, try again soon")
+		t.deny(w, r, host, &entry, start, http.StatusTooManyRequests, "rate limit exceeded, try again soon", auditDecisionRate)
 		return
 	}
 
-	if status, msg := t.admit(r.Context(), r, &entry); status != 0 {
-		t.finishLog(entry, start, status, 0)
-		writeRefusal(w, status, msg)
+	status, msg, decision := t.admit(r.Context(), r, &entry)
+	if status != 0 {
+		t.deny(w, r, host, &entry, start, status, msg, decision)
 		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
-		http.Error(w, "failed to read request body", http.StatusBadRequest)
+		t.deny(w, r, host, &entry, start, http.StatusBadRequest, "failed to read request body", auditDecisionDeny)
 		return
 	}
 	if len(body) > maxBodyBytes {
-		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		t.deny(w, r, host, &entry, start, http.StatusRequestEntityTooLarge, "request body too large", auditDecisionRate)
 		return
 	}
+	bytesIn := int64(len(body))
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
+	r.ContentLength = bytesIn
 
 	origHost := r.Host
 	proto := r.Header.Get("X-Forwarded-Proto")
@@ -951,7 +1140,7 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 
 	var reqBuf bytes.Buffer
 	if err := r.Write(&reqBuf); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		t.deny(w, r, host, &entry, start, http.StatusBadRequest, "bad request", auditDecisionDeny)
 		return
 	}
 
@@ -981,13 +1170,11 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 	t.up.Add(int64(reqBuf.Len()))
 	dbg("server: request %s %s host=%s stream=%d reqbytes=%d", method, path, host, id, reqBuf.Len())
 	if err := t.send(r.Context(), frameNew, id, nil); err != nil {
-		t.finishLog(entry, start, http.StatusBadGateway, 0)
-		http.Error(w, "tunnel offline", http.StatusBadGateway)
+		t.deny(w, r, host, &entry, start, http.StatusBadGateway, "tunnel offline", auditDecisionDeny)
 		return
 	}
 	if err := t.sendData(id, reqBuf.Bytes()); err != nil {
-		t.finishLog(entry, start, http.StatusBadGateway, 0)
-		http.Error(w, "tunnel write failed", http.StatusBadGateway)
+		t.deny(w, r, host, &entry, start, http.StatusBadGateway, "tunnel write failed", auditDecisionDeny)
 		return
 	}
 	dbg("server: sent request for stream %d, reading response", id)
@@ -1003,15 +1190,19 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 		// Request bytes crossed the tunnel; count them toward the byte cap
 		// because no response bytes will ever be counted.
 		t.down.Add(int64(reqBuf.Len()))
-		body := fmt.Sprintf("{\"status\":\"accepted\",\"stream_id\":%d}\n", id)
+		respBody := fmt.Sprintf("{\"status\":\"accepted\",\"stream_id\":%d}\n", id)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if entry.Cost > 0 {
 			w.Header().Set("X-Imok-Cost", strconv.FormatInt(entry.Cost, 10))
 		}
 		w.WriteHeader(http.StatusAccepted)
-		io.WriteString(w, body)
-		t.finishLog(entry, start, http.StatusAccepted, int64(len(body)))
+		io.WriteString(w, respBody)
+		t.finishLog(entry, start, http.StatusAccepted, int64(len(respBody)))
+		t.auditRequest(r, host, auditRequestAllow, http.StatusAccepted, decision, entry.Cost, bytesIn, int64(len(respBody)))
+		if entry.Cost > 0 {
+			t.auditRequest(r, host, auditRequestMeter, http.StatusAccepted, decision, entry.Cost, bytesIn, int64(len(respBody)))
+		}
 		go func() {
 			timer := time.NewTimer(oneWayStreamTTL)
 			defer timer.Stop()
@@ -1030,6 +1221,7 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 		dbg("server: read response failed for stream %d: %v", id, err)
 		t.finishLog(entry, start, http.StatusBadGateway, 0)
 		http.Error(w, "tunnel error: "+err.Error(), http.StatusBadGateway)
+		t.auditRequest(r, host, auditRequestDeny, http.StatusBadGateway, auditDecisionDeny, entry.Cost, bytesIn, 0)
 		return
 	}
 	defer resp.Body.Close()
@@ -1048,6 +1240,10 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 	n, _ := io.Copy(flushWriter{w: w, fl: fl}, resp.Body)
 	t.down.Add(n)
 	t.finishLog(entry, start, resp.StatusCode, n)
+	t.auditRequest(r, host, auditRequestAllow, resp.StatusCode, decision, entry.Cost, bytesIn, n)
+	if entry.Cost > 0 {
+		t.auditRequest(r, host, auditRequestMeter, resp.StatusCode, decision, entry.Cost, bytesIn, n)
+	}
 }
 
 func (t *tunnel) finishLog(e reqLog, start time.Time, status int, n int64) {

@@ -201,8 +201,11 @@ hits count too) serves `/ws`, `/`, `/requests.json` and `/_ask`.
 Server flood flags:
 
 - `--rate-limit N` (default 5, 0 = off) and `--rate-burst N` (default 10):
-  token bucket per visitor IP and per tunnel. The visitor IP is the first
-  `X-Forwarded-For` entry (Caddy sets it to the real visitor) or `RemoteAddr`.
+  token bucket per visitor IP and per tunnel. The visitor IP comes from
+  `CF-Connecting-IP` (Cloudflare sets the real visitor when the host is
+  proxied), else the first `X-Forwarded-For` entry (Caddy), else `RemoteAddr`.
+  If a host reaches the origin without Cloudflare, a client can spoof
+  `CF-Connecting-IP`; keep the orange cloud on or set Caddy `trusted_proxies`.
 - `--max-concurrent N` (default 32, 0 = off): open visitor requests per tunnel.
 - Sandbox tunnels ignore these values and use 2/s burst 4 and 8 open requests.
 
@@ -210,6 +213,111 @@ Response headers added by the server:
 - `X-Imok-Cost: N`: credits charged for this request (only when N > 0).
 - `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-For`: the original
   host, scheme and visitor IP, same as before.
+
+### Token store and shop admin API (`--tokens-file`)
+
+For self-serve B2B/Pro sales, the server can hold sold tokens in one JSON file
+(`--tokens-file PATH`, env `IMOK_TOKENS_FILE`). Empty = the old single-token
+mode (`--token` / `IMOK_TOKEN`) stays in place for local dev. When a store is
+set, the legacy `--token` is still accepted as an operator token.
+
+Each record (JSON array in the file, mode 0600):
+
+```json
+{
+  "token": "imok_live_<48 hex>",
+  "label": "acme-prod",
+  "allowed_names": ["acme-bot"],
+  "allowed_domains": ["https://acme.com"],
+  "max_lifetime": "30m",
+  "max_requests": 10,
+  "max_bytes": 0,
+  "force_one_way": true,
+  "force_approve": false,
+  "created_at": "2026-12-29T00:00:00Z"
+}
+```
+
+- The file is written atomically (temp file + fsync + rename + folder fsync)
+  and guarded in memory by a read/write lock. A corrupt file stops the server
+  at start (fail shut).
+- Register lookup uses constant-time comparison. Token lookup wins over the
+  legacy token.
+- `allowed_names` non-empty: `--name` must be one of them (a `name.base-domain`
+  form is accepted; an empty `--name` auto-claims the only allowed name; with
+  several names the client must pick one). Wrong name → `E token not authorized
+  for this subdomain`.
+- `allowed_domains` non-empty (scheme and path are stripped, `https://Acme.com/`
+  → `acme.com`): `--domain` must be listed. A token with only domains needs
+  one of them; a restricted token cannot claim an unlisted domain →
+  `token not authorized for this domain`.
+- Ceilings: `max_lifetime` (Go duration, `"0s"` = none) is the most the tunnel
+  may live; `max_requests` and `max_bytes` are upper bounds (0 = none). The
+  client may ask for less; the server clamps to the lower of the two.
+- Enterprise policy locks: `force_one_way: true` turns `--one-way` on, and
+  `force_approve: true` turns ask-first on, whatever the client asks for.
+
+Admin REST API on the control host (same admin token as the inspector: Bearer
+or Basic):
+
+| Call | What it does |
+|---|---|
+| `POST /api/tokens` | Create a token from a JSON record (all fields optional; `label` and locks are yours to set). If `token` is empty the server generates `imok_live_<24 random bytes as hex>`. `201` with the full record. Duplicate token → `409`. Bad field → `400`. |
+| `GET /api/tokens` | JSON array of all records. Token values are masked (`imok_live_…abcd`); add `?reveal=1` for full values. |
+| `DELETE /api/tokens/{token}` | Revoke: removes the token from disk and memory and disconnects every live tunnel using it (`E token revoked`). `200 {"revoked":true,"disconnected":N}`; unknown token → `404`. |
+
+Without `--tokens-file`, the three calls answer `404 token store not configured
+(use --tokens-file)`.
+
+```sh
+# create a package for a customer
+curl -s -X POST https://hub.example.com/api/tokens \
+  -H "Authorization: Bearer $IMOK_ADMIN_TOKEN" \
+  -d '{"label":"acme-prod","allowed_names":["acme-bot"],"force_one_way":true,"max_requests":100}'
+
+# list (masked) and revoke
+curl -s https://hub.example.com/api/tokens -H "Authorization: Bearer $IMOK_ADMIN_TOKEN"
+curl -s -X DELETE https://hub.example.com/api/tokens/imok_live_... -H "Authorization: Bearer $IMOK_ADMIN_TOKEN"
+```
+
+A shop backend calls these endpoints server-to-server after payment. The admin
+token never goes to the browser.
+
+### Anonymous sandbox creation limit (`--sandbox-per-hour`)
+
+Each client IP may create at most `--sandbox-per-hour` anonymous sandbox
+tunnels per clock hour (default 5, `0` = off). Counted at register, keyed by
+the WebSocket client IP (`CF-Connecting-IP`, else first `X-Forwarded-For`, else
+`RemoteAddr`). Over the
+limit the server sends `E sandbox rate limit exceeded: set IMOK_TOKEN for
+unlimited tunnels` and closes the socket. The counter is in memory with a
+fixed one-hour window.
+
+### Compliance audit log (`--audit-log`)
+
+`--audit-log PATH` (env `IMOK_AUDIT_LOG`) appends one JSON line per tunnel
+lifecycle event and per completed or refused visitor request. The file is
+opened append-only (mode 0600); old lines are never changed.
+
+| Field | Value |
+|---|---|
+| `ts` | UTC time, `RFC3339Nano` |
+| `event` | `tunnel_open`, `tunnel_close`, `request_allowed`, `request_denied`, `request_metered` |
+| `tunnel_host` | primary tunnel host |
+| `token_label` | token record label, `"shared"` for the legacy `--token`, `"sandbox"` for anonymous |
+| `visitor_ip` | client IP (`CF-Connecting-IP`, else first `X-Forwarded-For`, else `RemoteAddr`) |
+| `method`, `path` | HTTP method and path with query (for requests) |
+| `status` | HTTP status the visitor got, or `0` for tunnel events |
+| `one_way` | true when the tunnel is a one-way diode |
+| `decision` | `open`, `approved`, `denied`, `timeout`, `rate_limited`, `budget` |
+| `cost` | credits charged (same number as `X-Imok-Cost`) |
+| `bytes_in` | request body bytes |
+| `bytes_out` | response body bytes (one-way: the 202 JSON length) |
+
+Every allowed request writes `request_allowed`; when `cost > 0` it also writes
+`request_metered`. Every refusal (ask deny/timeout, budget, caps, flood limits,
+413, tunnel errors) writes `request_denied` with the decision. Request bodies
+and headers (`Authorization`, `Cookie`, ...) are never logged.
 
 ### Wire protocol (one WebSocket per tunnel)
 
@@ -444,7 +552,10 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 | `main.go` | CLI flags, quick setup, `imok server`, `imok mcp` entry, usage |
 | `client.go` | CLI glue: reconnect loop and the SDK callbacks |
 | `server.go` | tunnel registry, HTTP proxy, offer policy (ask, credits, caps, diode), sandbox, flood limits, inspector |
-| `limiter.go` | per-IP token bucket and visitor IP lookup |
+| `tokens.go` | token records, atomic JSON store, constant-time lookup, masks |
+| `tokens_api.go` | `/api/tokens` create/list/revoke and live-session kick |
+| `audit.go` | append-only JSONL compliance log |
+| `limiter.go` | per-IP token bucket, hourly sandbox counter, visitor IP lookup |
 | `protocol.go` | frame types and JSON messages (server side) |
 | `stream.go` | queued reader for one stream |
 | `cli.go` | terminal layout: QR, log, stats, meter, diode line, sandbox banner, ask prompt |
@@ -459,7 +570,9 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 
 ## Security notes / roadmap
 
-- The shared token (`--token` / `IMOK_TOKEN`) gives full tunnels. Clients without a token get the anonymous sandbox: random name, 15m, 50 requests, 5 MB, tighter flood limits. A wrong token is refused. One token for all users; add per-user tokens later.
+- The shared token (`--token` / `IMOK_TOKEN`) gives full tunnels. Clients without a token get the anonymous sandbox: random name, 15m, 50 requests, 5 MB, tighter flood limits, and at most `--sandbox-per-hour` creations per IP per hour (default 5). A wrong token is refused.
+- Sold packages use the token store (`--tokens-file`): one record per token with label, allowed names/domains, ceilings and policy locks (`force_one_way`, `force_approve`). Admin REST API on the control host creates, lists and revokes them; a revoked token disconnects live tunnels at once. Statuses (active/revoked) are not stored: a revoked token is deleted from the file.
+- The compliance audit log (`--audit-log`) is append-only JSONL with no bodies or headers. It is not a hash chain; ship or seal the file to an external store for tamper-evidence.
 - The control host (`/`, `/requests.json`, `/_ask`) needs the admin token (`--admin-token` / `IMOK_ADMIN_TOKEN`, fallback `--token`). Empty token leaves it open (local dev only).
 - Flood limits: per visitor IP per tunnel (`--rate-limit`, `--rate-burst`, default 5/s burst 10) and open requests per tunnel (`--max-concurrent`, default 32). Refused requests count toward the rate limit.
 - Each tunnel session is closed after `--max-lifetime` (free plan: 1 hour; sandbox: 15 minutes). A new tunnel gets a new session.

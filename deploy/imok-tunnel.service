@@ -8,10 +8,15 @@ Type=simple
 # Shared token: full tunnels (custom names, longer sessions). Clients without
 # it get the anonymous sandbox (random name, 15m, 50 req, 5 MB).
 Environment=IMOK_TOKEN=replace-with-your-token
-# Admin token for the inspector, /requests.json and /_ask. Falls back to
-# IMOK_TOKEN when unset. Use a different value in production.
+# Sold tokens (one JSON record per package; atomic writes). Empty = legacy
+# single-token mode only. The shop backend manages it through /api/tokens.
+Environment=IMOK_TOKENS_FILE=/opt/imok/tokens.json
+# Append-only JSONL compliance log (no bodies or headers). Empty = off.
+Environment=IMOK_AUDIT_LOG=/opt/imok/audit.jsonl
+# Admin token for the inspector, /requests.json, /_ask and /api/tokens. Falls
+# back to IMOK_TOKEN when unset. Use a different value in production.
 Environment=IMOK_ADMIN_TOKEN=replace-with-your-admin-token
-ExecStart=/opt/imok/imok-server server --listen 172.18.0.1:8088 --base-domain example.com --control-host hub.example.com --public-scheme https --max-lifetime 1h --rate-limit 5 --rate-burst 10 --max-concurrent 32
+ExecStart=/opt/imok/imok-server server --listen 172.18.0.1:8088 --base-domain example.com --control-host hub.example.com --public-scheme https --max-lifetime 1h --rate-limit 5 --rate-burst 10 --max-concurrent 32 --sandbox-per-hour 5
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

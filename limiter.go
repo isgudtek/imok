@@ -66,10 +66,68 @@ func (l *ipLimiter) allow(key string, rps float64, burst int) bool {
 	return true
 }
 
-// clientIP returns the visitor IP for rate limiting. Behind Caddy the first
-// X-Forwarded-For entry is the visitor, because Caddy replaces the header when
-// no trusted proxies are configured. Direct connections use RemoteAddr.
+// countLimiter is a fixed-window counter per key, for example anonymous
+// sandbox creations per IP per hour. Memory stays bounded: expired entries
+// are pruned when the table grows past maxCountKeys.
+type countLimiter struct {
+	mu     sync.Mutex
+	counts map[string]*countEntry
+}
+
+type countEntry struct {
+	n     int
+	reset time.Time
+}
+
+const maxCountKeys = 10000
+
+func newCountLimiter() *countLimiter {
+	return &countLimiter{counts: map[string]*countEntry{}}
+}
+
+// allow counts one use for key inside the fixed window. limit <= 0 means no
+// limit. It returns the number of uses left after this one, and whether the
+// use is allowed.
+func (l *countLimiter) allow(key string, limit int, window time.Duration) (int, bool) {
+	if limit <= 0 || window <= 0 {
+		return 0, true
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.counts) > maxCountKeys {
+		for k, e := range l.counts {
+			if now.After(e.reset) {
+				delete(l.counts, k)
+			}
+		}
+	}
+	e := l.counts[key]
+	if e == nil || !now.Before(e.reset) {
+		e = &countEntry{reset: now.Add(window)}
+		l.counts[key] = e
+	}
+	if e.n >= limit {
+		return 0, false
+	}
+	e.n++
+	return limit - e.n, true
+}
+
+// clientIP returns the visitor IP for rate limiting and audit. Order:
+//  1. CF-Connecting-IP: set by Cloudflare to the real visitor when the host is
+//     proxied (the public botarena.fun setup is proxied, so XFF is only the
+//     Cloudflare edge IP).
+//  2. First X-Forwarded-For entry: the visitor behind Caddy with no proxy in
+//     front (Caddy replaces XFF unless trusted_proxies is set).
+//  3. RemoteAddr: direct connections.
+//
+// Note: a visitor who reaches the origin without Cloudflare can spoof
+// CF-Connecting-IP. Keep the orange cloud on, or add Caddy trusted_proxies.
 func clientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
+		return cf
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		first := strings.TrimSpace(strings.Split(xff, ",")[0])
 		if net.ParseIP(first) != nil {

@@ -19,7 +19,7 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 var debugOn = os.Getenv("IMOK_DEBUG") != ""
 
@@ -314,6 +314,9 @@ func runServer(args []string) {
 	rateLimit := fs.Float64("rate-limit", 5, "visitor requests per second per IP per tunnel (0 = off)")
 	rateBurst := fs.Int("rate-burst", 10, "burst size for --rate-limit")
 	maxConcurrent := fs.Int("max-concurrent", 32, "open visitor requests per tunnel (0 = off)")
+	tokensFile := fs.String("tokens-file", os.Getenv("IMOK_TOKENS_FILE"), "JSON file with sold token records (empty = legacy single-token mode)")
+	sandboxPerHour := fs.Int("sandbox-per-hour", 5, "anonymous sandbox tunnel creations per client IP per hour (0 = off)")
+	auditLog := fs.String("audit-log", os.Getenv("IMOK_AUDIT_LOG"), "append-only JSONL compliance log path (empty = off)")
 	fs.Parse(args)
 
 	logger := log.New(os.Stderr, "imok: ", log.LstdFlags)
@@ -326,13 +329,29 @@ func runServer(args []string) {
 	srv.rateLimit = *rateLimit
 	srv.rateBurst = *rateBurst
 	srv.maxConcurrent = *maxConcurrent
+	srv.sandboxPerHour = *sandboxPerHour
+	if *tokensFile != "" {
+		store, err := openTokenStore(*tokensFile)
+		if err != nil {
+			logger.Fatalf("token store: %v", err)
+		}
+		srv.tokens = store
+	}
+	if *auditLog != "" {
+		al, err := openAuditLog(*auditLog)
+		if err != nil {
+			logger.Fatalf("audit log: %v", err)
+		}
+		srv.audit = al
+		defer al.Close()
+	}
 	httpSrv := &http.Server{
 		Addr:              *listen,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	logger.Printf("listening on %s · base domain %s · control host %s · token %v · admin auth %v · rate %.1f/s burst %d · max concurrent %d",
-		*listen, srv.baseDomain, srv.controlHost, srv.token != "", srv.adminToken != "", srv.rateLimit, srv.rateBurst, srv.maxConcurrent)
+	logger.Printf("listening on %s · base domain %s · control host %s · token %v · tokens file %v · admin auth %v · rate %.1f/s burst %d · max concurrent %d · sandbox %d/h per IP · audit log %v",
+		*listen, srv.baseDomain, srv.controlHost, srv.token != "", srv.tokens != nil, srv.adminToken != "", srv.rateLimit, srv.rateBurst, srv.maxConcurrent, srv.sandboxPerHour, srv.audit != nil)
 	if srv.adminToken == "" {
 		logger.Printf("WARNING: no admin token; the control host (inspector, /requests.json, /_ask) is open. Use --admin-token or --token.")
 	}
@@ -359,6 +378,7 @@ Usage:
   imok mcp                               MCP server on stdio for AI agents
   imok server [--listen 127.0.0.1:8088] [--base-domain botarena.fun] [--control-host hub.botarena.fun]
               [--token T] [--admin-token A] [--max-lifetime 1h] [--rate-limit 5] [--rate-burst 10] [--max-concurrent 32]
+              [--tokens-file tokens.json] [--sandbox-per-hour 5] [--audit-log audit.jsonl]
   imok version
 
 Offer flags for imok http (enforced by the server for every visitor):
