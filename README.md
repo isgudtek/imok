@@ -76,6 +76,25 @@ imok http 3000 --domain app.example.com # custom domain (CNAME to the tunnel ser
 
 Flags: `--server` (default `wss://hub.botarena.fun/ws`, or `IMOK_SERVER`), `--name`, `--domain`, `--token` (or `IMOK_TOKEN`), `--local-host` (default `127.0.0.1`).
 
+### Permissioned and metered tunnels (the offer)
+
+The client can offer a tunnel that is not open to all. The server enforces the offer for every visitor request:
+
+```sh
+imok http 3000 --approve                          # ask-first access
+imok http 3000 --price 5 --budget 100              # priced requests, 100-credit budget
+imok http 3000 --max-requests 50 --max-bytes 100MB # caps for the session
+imok http 3000 --approve --price 2 --budget 10     # all of it together
+```
+
+- `--approve` (same as `--access ask`): every new visitor request stops and shows up in the owner's terminal as `ASK GET /book from <ip> — y+Enter allow · a always · n deny`. Type `y` and Enter to allow this one request, `a` and Enter to allow all requests for the rest of the session, or `n` and Enter to deny. No answer in 60 s means deny. The visitor gets `403` with the reason. When the owner allows all, the access mode changes to `open`.
+- `--price N` and `--budget N`: each allowed request costs `N` credits (the meter counts them, the server adds an `X-Imok-Cost` response header). When the next request would pass the budget, the visitor gets `402` with the credits left and the price. Credits are a plain counter in this version, no payment provider.
+- `--max-requests N`: after `N` allowed requests the visitor gets `429`.
+- `--max-bytes SIZE` (for example `30KB`, `100MB`): after that many response bytes the visitor gets `429`.
+- Default (no flags) is `open` and unmetered, same as before.
+
+The terminal shows the offer in the right column: `mode ask-first` or `mode open`, `meter 4/5 cr @2`, and the caps `req 2/4 · 42 B/1.0 MB`. The left log keeps refused requests too, with their status codes (`403`, `402`, `429`).
+
 The deploy needs the shared token: `imok http 3000 --token <token>` or `export IMOK_TOKEN=<token>`.
 
 In a terminal, the client uses two columns. The right column holds a small QR code (half-height blocks) and the stats summary: request count, active requests, status classes (2xx/3xx/4xx/5xx), bytes down/up. The left column shows the tunnel URL, the local URL, the time left on the free plan, and the request log, which flows upward with the newest request at the bottom. On small terminals (below about 83 columns or too few rows) it falls back to one column. The client asks the server for stats once per second over the same WebSocket (`frameStatsReq` / `frameStats`). The server keeps only small counters and the last 20 requests per tunnel. When output is not a terminal, the QR is skipped and stats print as one plain line when they change.
@@ -220,9 +239,11 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 
 - A shared token now protects the WebSocket: clients must send `--token` (or `IMOK_TOKEN`). It is one token for all users; replace it with per-user tokens later.
 - Each tunnel session is closed after `--max-lifetime` (free plan: 1 hour). A new tunnel gets a new session.
+- Offer flags are enforced on the server, so a visitor cannot skip them. `--approve` uses the client's terminal as the answer channel; the visitor sees only `403` until the owner answers. The approval answer channel is the tunnel owner's client, not a browser page; add SSO and an approval page later.
+- Credits (`--price`, `--budget`) are a counter only. No payment provider, no persistent balance yet.
 - The inspector (`hub.botarena.fun`) and `/requests.json` are still public. Add a login before real use.
 - Names are first-come while no tunnel with that name is online. Add scoped API tokens (hashed at rest) and TXT ownership checks for reserved names and custom domains.
 - Custom domains are accepted when DNS already points at the VPS and the client registered the host; add TXT verification for stricter ownership.
-- No rate/bandwidth limits yet. Add per-token limits and connection caps.
+- Caps are totals per tunnel session (`--max-requests`, `--max-bytes`). Add per-second rate limits, per-IP limits and connection caps.
 - HTTP/1.1 per request stream (one local connection per request); add WebSocket upgrade passthrough, keep-alive multiplexing, and raw TCP/UDP listeners.
 - Single VPS is a single point of failure; add a health-checked second edge and anycast/GeoDNS later.

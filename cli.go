@@ -38,6 +38,9 @@ type reporter struct {
 	W, H       int
 	leftW      int
 	rightCol   int // 1-based column where the right column starts
+
+	ask    *askMsg   // visitor request waiting for the owner's answer
+	lastSm *statsMsg // newest snapshot, so a redraw keeps the meter
 }
 
 const (
@@ -130,6 +133,8 @@ func (r *reporter) Ready(url, local string) {
 	r.url, r.local = url, local
 	r.lastSig = ""
 	r.lines = 0
+	r.ask = nil
+	r.lastSm = nil
 	r.qr = makeQR(url)
 	if !r.tty {
 		fmt.Fprintf(r.w, "\n  Tunnel ready: %s -> %s\n  Press Ctrl+C to stop.\n\n", url, local)
@@ -181,8 +186,84 @@ func (r *reporter) Stop() {
 }
 
 func statsHead(sm statsMsg) string {
-	return fmt.Sprintf("req %d  active %d  2xx %d  3xx %d  4xx %d  5xx %d  down %s  up %s",
+	head := fmt.Sprintf("req %d  active %d  2xx %d  3xx %d  4xx %d  5xx %d  down %s  up %s",
 		sm.Total, sm.Active, sm.S2xx, sm.S3xx, sm.S4xx, sm.S5xx, fmtBytes(sm.Down), fmtBytes(sm.Up))
+	if m := meterLine(sm); m != "" {
+		head += "  " + m
+	}
+	if c := capsLine(sm); c != "" {
+		head += "  " + c
+	}
+	return head
+}
+
+// accessName is the short access mode shown in the terminal.
+func accessName(sm statsMsg) string {
+	if sm.Access == "ask" {
+		return "ask-first"
+	}
+	return "open"
+}
+
+// meterLine shows credits spent against the budget, when the tunnel is priced.
+func meterLine(sm statsMsg) string {
+	switch {
+	case sm.Price > 0 && sm.Budget > 0:
+		return fmt.Sprintf("meter %d/%d cr @%d", sm.Spent, sm.Budget, sm.Price)
+	case sm.Price > 0:
+		return fmt.Sprintf("meter %d cr @%d", sm.Spent, sm.Price)
+	case sm.Budget > 0:
+		return fmt.Sprintf("meter %d/%d cr", sm.Spent, sm.Budget)
+	}
+	return ""
+}
+
+// capsLine shows request and traffic caps when the owner set them.
+func capsLine(sm statsMsg) string {
+	var parts []string
+	if sm.MaxRequests > 0 {
+		parts = append(parts, fmt.Sprintf("req %d/%d", sm.Allowed, sm.MaxRequests))
+	}
+	if sm.MaxBytes > 0 {
+		parts = append(parts, fmt.Sprintf("%s/%s", fmtBytes(sm.Down), fmtBytes(sm.MaxBytes)))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// askPrompt is the one-line question shown while a visitor waits for the
+// owner's answer in the terminal.
+func askPrompt(q *askMsg) string {
+	s := fmt.Sprintf("ASK %s %s", q.Method, q.Path)
+	if q.IP != "" {
+		s += " from " + q.IP
+	}
+	if q.Price > 0 {
+		s += fmt.Sprintf(" · %d cr", q.Price)
+	}
+	return s + " — y+Enter allow · a always · n deny"
+}
+
+// SetAsk shows or clears the pending visitor request. It redraws at once so
+// the owner sees the question between stats ticks.
+func (r *reporter) SetAsk(q *askMsg) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ask = q
+	if !r.tty {
+		if q != nil {
+			fmt.Fprintf(r.w, "  %s\n", askPrompt(q))
+		}
+		return
+	}
+	if r.side {
+		r.drawSide(r.lastSm)
+		return
+	}
+	sm := statsMsg{}
+	if r.lastSm != nil {
+		sm = *r.lastSm
+	}
+	r.drawOneColumn(sm)
 }
 
 // Stats queues a snapshot for the drawing goroutine. It never blocks the
@@ -201,6 +282,8 @@ func (r *reporter) Stats(sm statsMsg) {
 func (r *reporter) draw(sm statsMsg) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	cp := sm
+	r.lastSm = &cp
 	if !r.tty {
 		head := statsHead(sm)
 		if head == r.lastSig {
@@ -240,7 +323,11 @@ func (r *reporter) drawSide(sm *statsMsg) {
 		plan = p + " · Ctrl+C to stop"
 	}
 	left = append(left, plan)
-	left = append(left, "")
+	if r.ask != nil {
+		left = append(left, askPrompt(r.ask))
+	} else {
+		left = append(left, "")
+	}
 
 	logStart := len(left) // rows already used above the log area
 	logLines := []string{}
@@ -272,6 +359,13 @@ func (r *reporter) drawSide(sm *statsMsg) {
 			fmt.Sprintf("4xx %d  5xx %d", sm.S4xx, sm.S5xx),
 			fmt.Sprintf("down %s  up %s", fmtBytes(sm.Down), fmtBytes(sm.Up)),
 		}
+		right = append(right, "mode "+accessName(*sm))
+		if m := meterLine(*sm); m != "" {
+			right = append(right, m)
+		}
+		if c := capsLine(*sm); c != "" {
+			right = append(right, c)
+		}
 		for i := range right {
 			right[i] = truncPlain(right[i], r.qr.width)
 		}
@@ -301,6 +395,9 @@ func (r *reporter) drawOneColumn(sm statsMsg) {
 	lines := []string{"  " + statsHead(sm)}
 	if p := r.planText(&sm); p != "" {
 		lines = append(lines, "  "+p+" · Ctrl+C to stop")
+	}
+	if r.ask != nil {
+		lines = append(lines, "  "+askPrompt(r.ask))
 	}
 	recent := sm.Recent
 	if len(recent) > maxRecentShown {

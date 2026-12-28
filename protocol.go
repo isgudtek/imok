@@ -16,6 +16,9 @@ const (
 	frameClose    = 'C' // both ways: close a stream
 	frameStatsReq = 'S' // client -> server: ask for live tunnel stats (stream 0)
 	frameStats    = 'T' // server -> client: JSON statsMsg (stream 0)
+	frameAsk      = 'Q' // server -> client: JSON askMsg: a visitor waits for the owner's OK (stream 0)
+	frameAskDone  = 'q' // server -> client: JSON askDoneMsg: that pending request is resolved (stream 0)
+	frameDecision = 'K' // client -> server: JSON decisionMsg: owner allows or denies (stream 0)
 )
 
 const (
@@ -25,9 +28,52 @@ const (
 )
 
 type registerMsg struct {
-	Name   string `json:"name,omitempty"`
-	Domain string `json:"domain,omitempty"`
-	Token  string `json:"token,omitempty"`
+	Name   string    `json:"name,omitempty"`
+	Domain string    `json:"domain,omitempty"`
+	Token  string    `json:"token,omitempty"`
+	Policy policyMsg `json:"policy,omitempty"`
+}
+
+// policyMsg is what the tunnel owner offers. The server enforces it for every
+// visitor request.
+//
+//   - Access "open" serves everybody. Access "ask" sends each new request to
+//     the owner first: the owner allows once, allows all for the session, or
+//     denies.
+//   - Price is the number of credits one allowed request costs. Budget is the
+//     most credits visitors may spend through this tunnel. Zero means free or
+//     no limit.
+//   - MaxRequests and MaxBytes cap the total served requests and response
+//     bytes. Zero means no limit.
+type policyMsg struct {
+	Access      string `json:"access,omitempty"`
+	Price       int64  `json:"price,omitempty"`
+	Budget      int64  `json:"budget,omitempty"`
+	MaxRequests uint64 `json:"maxRequests,omitempty"`
+	MaxBytes    int64  `json:"maxBytes,omitempty"`
+}
+
+// askMsg tells the client that a visitor request waits for the owner's OK.
+type askMsg struct {
+	ID     uint64 `json:"id"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	IP     string `json:"ip,omitempty"`
+	Price  int64  `json:"price,omitempty"`
+}
+
+// askDoneMsg tells the client that a pending ask is over (approved, denied,
+// timed out, or covered by an allow-all).
+type askDoneMsg struct {
+	ID     uint64 `json:"id"`
+	Result string `json:"result"`
+}
+
+// decisionMsg is the owner's answer to one askMsg.
+type decisionMsg struct {
+	ID     uint64 `json:"id"`
+	Allow  bool   `json:"allow"`
+	Always bool   `json:"always,omitempty"`
 }
 
 type acceptedMsg struct {
@@ -51,6 +97,15 @@ type statsMsg struct {
 	// ExpiresIn is the seconds left before the server closes this session.
 	// Zero or missing means no limit.
 	ExpiresIn int64 `json:"expiresIn,omitempty"`
+
+	// Policy and meter of the tunnel, copied from the register message.
+	Access      string `json:"access,omitempty"`
+	Price       int64  `json:"price,omitempty"`
+	Budget      int64  `json:"budget,omitempty"`
+	Spent       int64  `json:"spent,omitempty"`
+	Allowed     uint64 `json:"allowed,omitempty"`
+	MaxRequests uint64 `json:"maxRequests,omitempty"`
+	MaxBytes    int64  `json:"maxBytes,omitempty"`
 }
 
 func encodeFrame(typ byte, stream uint32, payload []byte) []byte {

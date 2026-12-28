@@ -42,6 +42,23 @@ type clientConfig struct {
 	token     string
 	localHost string
 	localPort int
+
+	// Offer sent to the server (safer: "ask" access, price, budget, caps).
+	access      string
+	price       int64
+	budget      int64
+	maxRequests uint64
+	maxBytes    int64
+}
+
+func (cfg clientConfig) policy() policyMsg {
+	return policyMsg{
+		Access:      cfg.access,
+		Price:       cfg.price,
+		Budget:      cfg.budget,
+		MaxRequests: cfg.maxRequests,
+		MaxBytes:    cfg.maxBytes,
+	}
 }
 
 type clientState struct {
@@ -189,14 +206,14 @@ func (c *clientState) openStream(ctx context.Context, cfg clientConfig, cs *clie
 	}()
 }
 
-func runClient(cfg clientConfig, logger *log.Logger, rep *reporter) error {
+func runClient(cfg clientConfig, logger *log.Logger, rep *reporter, input <-chan string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	backoff := time.Second
 	for {
 		started := time.Now()
-		err := clientOnce(ctx, cfg, logger, rep)
+		err := clientOnce(ctx, cfg, logger, rep, input)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -225,7 +242,7 @@ func runClient(cfg clientConfig, logger *log.Logger, rep *reporter) error {
 	}
 }
 
-func clientOnce(ctx context.Context, cfg clientConfig, logger *log.Logger, rep *reporter) error {
+func clientOnce(ctx context.Context, cfg clientConfig, logger *log.Logger, rep *reporter, input <-chan string) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	// Prefer IPv4: many hosts have no working IPv6 route, and Cloudflare
 	// returns AAAA records for the tunnel hostname.
@@ -249,7 +266,12 @@ func clientOnce(ctx context.Context, cfg clientConfig, logger *log.Logger, rep *
 	st := &clientState{ws: conn, streams: map[uint32]*clientStream{}}
 	defer st.closeAll()
 
-	reg, _ := json.Marshal(registerMsg{Name: cfg.name, Domain: cfg.domain, Token: cfg.token})
+	ap := newApprover(st, rep, input)
+	askCtx, askCancel := context.WithCancel(ctx)
+	defer askCancel()
+	go ap.run(askCtx)
+
+	reg, _ := json.Marshal(registerMsg{Name: cfg.name, Domain: cfg.domain, Token: cfg.token, Policy: cfg.policy()})
 	if err := st.send(frameRegister, 0, reg); err != nil {
 		return err
 	}
@@ -321,6 +343,16 @@ connected:
 			if err := json.Unmarshal(payload, &sm); err == nil {
 				rep.Stats(sm)
 			}
+		case frameAsk:
+			var q askMsg
+			if err := json.Unmarshal(payload, &q); err == nil {
+				ap.add(q)
+			}
+		case frameAskDone:
+			var d askDoneMsg
+			if err := json.Unmarshal(payload, &d); err == nil {
+				ap.gotResult(d)
+			}
 		case frameError:
 			msg := string(payload)
 			if strings.HasPrefix(msg, "session limit") {
@@ -345,6 +377,10 @@ func parseHTTPArgs(args []string) (clientConfig, error) {
 		if a == "-h" || a == "--help" {
 			return cfg, flag.ErrHelp
 		}
+		if a == "--approve" {
+			cfg.access = "ask"
+			continue
+		}
 		if strings.HasPrefix(a, "--") {
 			key, val, hasVal := strings.Cut(a[2:], "=")
 			if !hasVal {
@@ -365,6 +401,36 @@ func parseHTTPArgs(args []string) (clientConfig, error) {
 				cfg.token = val
 			case "local-host":
 				cfg.localHost = val
+			case "access":
+				v := strings.ToLower(val)
+				if v != "ask" && v != "open" {
+					return cfg, fmt.Errorf("invalid --access %q (use ask or open)", val)
+				}
+				cfg.access = v
+			case "price":
+				n, err := strconv.ParseInt(val, 10, 64)
+				if err != nil || n < 0 {
+					return cfg, fmt.Errorf("invalid --price: %s", val)
+				}
+				cfg.price = n
+			case "budget":
+				n, err := strconv.ParseInt(val, 10, 64)
+				if err != nil || n < 0 {
+					return cfg, fmt.Errorf("invalid --budget: %s", val)
+				}
+				cfg.budget = n
+			case "max-requests":
+				n, err := strconv.ParseUint(val, 10, 64)
+				if err != nil {
+					return cfg, fmt.Errorf("invalid --max-requests: %s", val)
+				}
+				cfg.maxRequests = n
+			case "max-bytes":
+				n, err := parseByteSize(val)
+				if err != nil {
+					return cfg, fmt.Errorf("invalid --max-bytes: %s", val)
+				}
+				cfg.maxBytes = n
 			default:
 				return cfg, fmt.Errorf("unknown flag --%s", key)
 			}
@@ -396,6 +462,7 @@ func runHTTP(args []string) {
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Println("Usage: imok http <local-port> [--name name] [--domain custom.host] [--server wss://hub.botarena.fun/ws] [--token token] [--local-host 127.0.0.1]")
+			fmt.Println("       [--approve | --access open|ask] [--price credits] [--budget credits] [--max-requests n] [--max-bytes size]")
 			return
 		}
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -404,9 +471,31 @@ func runHTTP(args []string) {
 	logger := log.New(os.Stderr, "imok: ", 0)
 	rep := newReporter(os.Stdout)
 	defer rep.Stop()
-	if err := runClient(cfg, logger, rep); err != nil {
+	input := startStdin(os.Stdin)
+	if err := runClient(cfg, logger, rep, input); err != nil {
 		logger.Fatal(err)
 	}
+}
+
+// parseByteSize reads a size such as 4096, 64KB, 10MB or 0.5GB.
+func parseByteSize(s string) (int64, error) {
+	t := strings.ToUpper(strings.TrimSpace(s))
+	mul := int64(1)
+	for _, suffix := range []struct {
+		s   string
+		mul int64
+	}{{"GB", 1 << 30}, {"MB", 1 << 20}, {"KB", 1 << 10}, {"K", 1 << 10}, {"M", 1 << 20}, {"G", 1 << 30}, {"B", 1}} {
+		if strings.HasSuffix(t, suffix.s) {
+			mul = suffix.mul
+			t = strings.TrimSpace(strings.TrimSuffix(t, suffix.s))
+			break
+		}
+	}
+	v, err := strconv.ParseFloat(t, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("bad size")
+	}
+	return int64(v * float64(mul)), nil
 }
 
 func runServer(args []string) {
@@ -449,6 +538,13 @@ Usage:
   imok http <local-port> [--name name] [--domain custom.host] [--server url] [--token token]
   imok server [--listen 127.0.0.1:8088] [--base-domain botarena.fun] [--control-host hub.botarena.fun] [--max-lifetime 1h]
   imok version
+
+Offer flags for imok http (enforced by the server for every visitor):
+  --approve            ask-first access: type y, a (allow all) or n, then Enter
+  --price N            credits one allowed request costs
+  --budget N           most credits visitors may spend through the tunnel
+  --max-requests N     most allowed requests for this tunnel
+  --max-bytes SIZE     most response bytes for this tunnel (e.g. 10MB)
 
 Token: pass --token, or set IMOK_TOKEN in the environment for client and server.`)
 }

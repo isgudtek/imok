@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,7 +42,12 @@ type reqLog struct {
 	Status int       `json:"status"`
 	Bytes  int64     `json:"bytes"`
 	Ms     int64     `json:"ms"`
+	Cost   int64     `json:"cost,omitempty"`
 }
+
+// askTimeout is how long a visitor waits for the owner's answer before the
+// server refuses the request.
+const askTimeout = 60 * time.Second
 
 type tunnel struct {
 	server    *Server
@@ -61,6 +67,19 @@ type tunnel struct {
 
 	recentMu sync.Mutex
 	recent   []reqLog
+
+	// policyMu guards the offer set by the owner: access mode, price, budget,
+	// caps, the meter, and the waiters that wait for an answer.
+	policyMu sync.Mutex
+	access   string // "open" or "ask"; may flip to "open" on allow-all
+	price    int64
+	budget   int64
+	maxReqs  uint64
+	maxBytes int64
+	spent    int64
+	allowed  uint64
+	tasks    map[uint64]chan decisionMsg
+	askSeq   atomic.Uint64
 
 	writeMu sync.Mutex
 	closed  atomic.Bool
@@ -359,18 +378,183 @@ func (t *tunnel) stats() statsMsg {
 			expiresIn = int64((rem + time.Second - 1) / time.Second)
 		}
 	}
-	return statsMsg{
-		Total:     t.requests.Load(),
-		Active:    t.active.Load(),
-		Up:        t.up.Load(),
-		Down:      t.down.Load(),
-		S2xx:      t.s2xx.Load(),
-		S3xx:      t.s3xx.Load(),
-		S4xx:      t.s4xx.Load(),
-		S5xx:      t.s5xx.Load(),
-		Recent:    recent,
-		ExpiresIn: expiresIn,
+	t.policyMu.Lock()
+	access, price, budget, spent, allowed, maxReqs, maxBytes := t.access, t.price, t.budget, t.spent, t.allowed, t.maxReqs, t.maxBytes
+	t.policyMu.Unlock()
+	if access == "" {
+		access = "open"
 	}
+	return statsMsg{
+		Total:       t.requests.Load(),
+		Active:      t.active.Load(),
+		Up:          t.up.Load(),
+		Down:        t.down.Load(),
+		S2xx:        t.s2xx.Load(),
+		S3xx:        t.s3xx.Load(),
+		S4xx:        t.s4xx.Load(),
+		S5xx:        t.s5xx.Load(),
+		Recent:      recent,
+		ExpiresIn:   expiresIn,
+		Access:      access,
+		Price:       price,
+		Budget:      budget,
+		Spent:       spent,
+		Allowed:     allowed,
+		MaxRequests: maxReqs,
+		MaxBytes:    maxBytes,
+	}
+}
+
+// setPolicy stores the owner's offer and starts the ask table.
+func (t *tunnel) setPolicy(p policyMsg) {
+	if p.Access != "ask" {
+		p.Access = "open"
+	}
+	if p.Price < 0 {
+		p.Price = 0
+	}
+	if p.Budget < 0 {
+		p.Budget = 0
+	}
+	if p.MaxBytes < 0 {
+		p.MaxBytes = 0
+	}
+	t.policyMu.Lock()
+	t.access = p.Access
+	t.price = p.Price
+	t.budget = p.Budget
+	t.maxReqs = p.MaxRequests
+	t.maxBytes = p.MaxBytes
+	t.policyMu.Unlock()
+}
+
+// askOwner sends one pending request to the client and waits for the owner's
+// answer. It returns (0, "") when the request may go on, or an HTTP status and
+// a message for the visitor.
+func (t *tunnel) askOwner(ctx context.Context, r *http.Request) (int, string) {
+	id := t.askSeq.Add(1)
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	t.policyMu.Lock()
+	if t.access != "ask" {
+		// The owner pressed allow-all: this request goes through.
+		t.policyMu.Unlock()
+		return 0, ""
+	}
+	ch := make(chan decisionMsg, 1)
+	if t.tasks == nil {
+		t.tasks = map[uint64]chan decisionMsg{}
+	}
+	t.tasks[id] = ch
+	price := t.price
+	t.policyMu.Unlock()
+
+	payload, _ := json.Marshal(askMsg{ID: id, Method: r.Method, Path: r.URL.RequestURI(), IP: ip, Price: price})
+	if err := t.send(ctx, frameAsk, 0, payload); err != nil {
+		t.dropAsk(id)
+		return http.StatusBadGateway, "tunnel offline"
+	}
+	timer := time.NewTimer(askTimeout)
+	defer timer.Stop()
+	select {
+	case dec := <-ch:
+		if !dec.Allow {
+			return http.StatusForbidden, "access denied by the owner"
+		}
+		return 0, ""
+	case <-timer.C:
+		t.dropAsk(id)
+		t.notifyAskDone(id, "timeout")
+		return http.StatusForbidden, "access request timed out: the owner did not answer"
+	case <-r.Context().Done():
+		t.dropAsk(id)
+		return http.StatusRequestTimeout, "client went away"
+	case <-t.done:
+		t.dropAsk(id)
+		return http.StatusBadGateway, "tunnel closed"
+	}
+}
+
+func (t *tunnel) dropAsk(id uint64) {
+	t.policyMu.Lock()
+	delete(t.tasks, id)
+	t.policyMu.Unlock()
+}
+
+func (t *tunnel) notifyAskDone(id uint64, result string) {
+	payload, _ := json.Marshal(askDoneMsg{ID: id, Result: result})
+	t.send(context.Background(), frameAskDone, 0, payload)
+}
+
+// resolveAsk applies the owner's answer. Allow-all opens the tunnel for the
+// rest of the session and wakes every waiter.
+func (t *tunnel) resolveAsk(dm decisionMsg) {
+	t.policyMu.Lock()
+	ch := t.tasks[dm.ID]
+	if ch == nil {
+		t.policyMu.Unlock()
+		return
+	}
+	delete(t.tasks, dm.ID)
+	result := "denied"
+	if dm.Allow {
+		result = "approved"
+	}
+	var others []uint64
+	if dm.Allow && dm.Always {
+		result = "allowed-all"
+		t.access = "open"
+		for id, c := range t.tasks {
+			c <- decisionMsg{ID: id, Allow: true}
+			delete(t.tasks, id)
+			others = append(others, id)
+		}
+	}
+	t.policyMu.Unlock()
+	select {
+	case ch <- dm:
+	default:
+	}
+	t.notifyAskDone(dm.ID, result)
+	for _, id := range others {
+		t.notifyAskDone(id, "allowed-all")
+	}
+}
+
+// admit applies the tunnel offer to one visitor request. It returns (0, "")
+// when the request may go on; then it has charged the price and counted the
+// request. Otherwise it returns the HTTP status and message for the visitor.
+func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int, string) {
+	t.policyMu.Lock()
+	askMode := t.access == "ask"
+	t.policyMu.Unlock()
+	if askMode {
+		if status, msg := t.askOwner(ctx, r); status != 0 {
+			return status, msg
+		}
+	}
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	if t.maxReqs > 0 && t.allowed >= t.maxReqs {
+		return http.StatusTooManyRequests, fmt.Sprintf("request limit reached: this tunnel sells %d requests", t.maxReqs)
+	}
+	if t.maxBytes > 0 && t.down.Load() >= t.maxBytes {
+		return http.StatusTooManyRequests, fmt.Sprintf("traffic limit reached: %s of %s used", fmtBytes(t.down.Load()), fmtBytes(t.maxBytes))
+	}
+	if t.budget > 0 && t.spent+t.price > t.budget {
+		return http.StatusPaymentRequired, fmt.Sprintf("payment required: %d credits left, this request costs %d credits", t.budget-t.spent, t.price)
+	}
+	t.allowed++
+	t.spent += t.price
+	entry.Cost = t.price
+	return 0, ""
+}
+
+// writeRefusal answers a visitor whose request the policy did not admit.
+func writeRefusal(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	io.WriteString(w, msg+"\n")
 }
 
 func (t *tunnel) send(ctx context.Context, typ byte, stream uint32, payload []byte) error {
@@ -487,6 +671,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			t.hosts = hosts
 			t.name = rm.Name
+			t.setPolicy(rm.Policy)
 			registered = true
 			acc, _ := json.Marshal(acceptedMsg{Host: primary, URL: s.publicScheme + "://" + primary, Hosts: hosts})
 			if err := t.send(context.Background(), frameAccepted, 0, acc); err != nil {
@@ -537,6 +722,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if payload, err := json.Marshal(t.stats()); err == nil {
 				t.send(context.Background(), frameStats, 0, payload)
 			}
+
+		case frameDecision:
+			if !registered {
+				continue
+			}
+			var dm decisionMsg
+			if err := json.Unmarshal(payload, &dm); err == nil {
+				t.resolveAsk(dm)
+			}
 		}
 	}
 }
@@ -575,6 +769,12 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 	defer t.active.Add(-1)
 
 	entry := reqLog{Time: start, Host: host, Method: method, Path: path}
+
+	if status, msg := t.admit(r.Context(), r, &entry); status != 0 {
+		t.finishLog(entry, start, status, 0)
+		writeRefusal(w, status, msg)
+		return
+	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
@@ -655,6 +855,9 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 		for _, v := range vv {
 			w.Header().Add(k, v)
 		}
+	}
+	if entry.Cost > 0 {
+		w.Header().Set("X-Imok-Cost", strconv.FormatInt(entry.Cost, 10))
 	}
 	w.WriteHeader(resp.StatusCode)
 	fl, _ := w.(http.Flusher)
