@@ -7,6 +7,12 @@ Instant public URLs for localhost. One Go binary. No account. Any subdomain gets
   → https://myapp.botarena.fun -> http://127.0.0.1:3000
 ```
 
+## Download
+
+Prebuilt binaries: https://github.com/isgudtek/imok/releases/latest (`imok-darwin-arm64`, `imok-linux-amd64`). Or build it: `go build -o imok .` (Go 1.26+). One binary runs both `imok server` and `imok http`.
+
+An agent skill for this repo lives in [`skills/imok-tunnel/SKILL.md`](skills/imok-tunnel/SKILL.md): where to download, how to configure, and recipes.
+
 Want your own copy with your own domain? Jump to [Install your own copy](#install-your-own-copy-self-host).
 
 ## Why this is better than ngrok / Cloudflare Tunnel / Pinggy
@@ -68,6 +74,25 @@ Flags:
 
 ## Run the client
 
+No arguments in a terminal starts a quick setup. Type the port, then enter or
+change the offer flags; Enter keeps the value in brackets:
+
+```
+imok quick setup — Enter keeps the value in brackets
+  server wss://hub.botarena.fun/ws, token from IMOK_TOKEN, Ctrl+D cancels
+  local port [3000]: 9112
+  name (blank = random): myapp
+  access: open or ask [open]: ask
+  price per request in credits (0 = free) [0]: 5
+  budget in credits (0 = no limit) [0]: 100
+  max requests (0 = no limit) [0]:
+  max bytes, e.g. 10MB (0 = no limit) [0]:
+```
+
+`./imok` with no arguments and `./imok http` with no port both start this setup when
+stdin is a terminal. Ctrl+D cancels. With stdin as a pipe, both keep the old
+behaviour (usage or error), so scripts are not affected.
+
 ```
 imok http 3000                          # random name, e.g. https://k7f2xq9a.botarena.fun
 imok http 3000 --name myapp             # https://myapp.botarena.fun
@@ -100,6 +125,62 @@ The deploy needs the shared token: `imok http 3000 --token <token>` or `export I
 In a terminal, the client uses two columns. The right column holds a small QR code (half-height blocks) and the stats summary: request count, active requests, status classes (2xx/3xx/4xx/5xx), bytes down/up. The left column shows the tunnel URL, the local URL, the time left on the free plan, and the request log, which flows upward with the newest request at the bottom. On small terminals (below about 83 columns or too few rows) it falls back to one column. The client asks the server for stats once per second over the same WebSocket (`frameStatsReq` / `frameStats`). The server keeps only small counters and the last 20 requests per tunnel. When output is not a terminal, the QR is skipped and stats print as one plain line when they change.
 
 The client reconnects by itself with backoff. Ctrl+C stops cleanly.
+
+### What a visitor sees
+
+| Situation | Status | Body |
+|---|---|---|
+| Request allowed (open, or owner allowed) | app's status | app's response |
+| Tunnel name is not online | `404` | small HTML page: "No tunnel is online at <host>" |
+| Ask-first, owner denied | `403` | `access denied by the owner` |
+| Ask-first, no owner answer in 60 s | `403` | `access request timed out: the owner did not answer` |
+| Ask-first, tunnel closed while waiting | `502` | `tunnel closed` |
+| Priced tunnel, budget would be passed | `402` | `payment required: N credits left, this request costs M credits` |
+| Request cap reached | `429` | `request limit reached: this tunnel sells N requests` |
+| Byte cap reached | `429` | `traffic limit reached: X of Y used` |
+| Request body bigger than 32 MB | `413` | `request body too large` |
+| Tunnel write failed or local app unreachable | `502` | `tunnel offline` / `tunnel error: ...` |
+
+With ask-first, the budget and cap checks run before the owner is asked, so the
+owner is not bothered by a request that cannot be paid or served today.
+
+Response headers added by the server:
+- `X-Imok-Cost: N`: credits charged for this request (only when N > 0).
+- `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-For`: the original
+  host, scheme and visitor IP, same as before.
+
+### Wire protocol (one WebSocket per tunnel)
+
+Frames are binary: `[1 byte type][4 bytes stream id][payload]`. Stream id 0 is
+the control channel. `imok http` connects to `<server>/ws`, sends `register`
+and waits for `accepted` or `error`. Then the server sends `new` for each
+visitor request, `data` chunks both ways, and `close`.
+
+| Type | Dir | Payload (stream 0 unless noted) |
+|---|---|---|
+| `R` frameRegister | client → server | JSON `{name, domain, token, policy{access, price, budget, maxRequests, maxBytes}}` |
+| `A` frameAccepted | server → client | JSON `{host, url, hosts}` |
+| `E` frameError | server → client | text, e.g. `invalid token`, `session limit reached: ...` |
+| `N` frameNew | server → client | none; open a stream to the local port |
+| `D` frameData | both | raw bytes (chunks up to 32 KB) |
+| `C` frameClose | both | none; close a stream |
+| `S` frameStatsReq | client → server | none; ask for stats once per second |
+| `T` frameStats | server → client | JSON `statsMsg`: counters, recent log, expiresIn, access, price, budget, spent, allowed, maxRequests, maxBytes |
+| `Q` frameAsk | server → client | JSON `askMsg{id, method, path, ip, price}`; a visitor waits for the owner |
+| `K` frameDecision | client → server | JSON `decisionMsg{id, allow, always}`; owner's answer (`always` opens the tunnel for the session) |
+| `q` frameAskDone | server → client | JSON `askDoneMsg{id, result}`; result is `approved`, `denied`, `timeout` or `allowed-all` |
+
+The server keeps only counters and the last 20 requests per tunnel (last 200
+for the inspector). It does not store request or response bodies.
+
+What is not built yet: x402 payments. The `402` refusal is plain text and carries
+no x402 `PAYMENT-REQUIRED` header; the server does not accept `PAYMENT-SIGNATURE`
+and does not call a facilitator. Adding x402 v2 means: send the base64
+`PAYMENT-REQUIRED` JSON (scheme `exact`, CAIP-2 network, `amount`, `asset`,
+`payTo`, `resource`) with the `402`; on a request with `PAYMENT-SIGNATURE`, call
+the facilitator `/verify`, serve, then `/settle` and return `PAYMENT-RESPONSE`.
+The tunnel server is the right place for this, because it already sits in front
+of every request and already knows the price.
 
 ## Local test (no DNS, no TLS)
 
@@ -234,6 +315,20 @@ Build the new server binary, copy it to `/opt/imok/imok-server.new`, then `mv /o
 ### Certificates at scale
 
 The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cloudflare DNS-01 and renewed by Caddy without action. New tunnel names do not use Let's Encrypt rate limit. Custom domains outside `botarena.fun` are not covered by this certificate; they need their own certificate (for example an on-demand fallback block with `/_ask`).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `main.go` | flags, client loop, server main, interactive quick setup |
+| `server.go` | tunnel registry, HTTP proxy, offer policy (ask, credits, caps), inspector |
+| `protocol.go` | frame types and JSON messages |
+| `stream.go` | queued reader for one stream |
+| `cli.go` | terminal layout: QR, log, stats, meter, ask prompt |
+| `approve.go` | owner answers from stdin, ask queue |
+| `deploy/` | systemd unit and Caddyfile templates (placeholders only) |
+| `skills/imok-tunnel/SKILL.md` | agent skill: download, configure, recipes |
+| `README.md` | this file |
 
 ## Security notes / roadmap
 

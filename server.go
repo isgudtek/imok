@@ -526,7 +526,12 @@ func (t *tunnel) resolveAsk(dm decisionMsg) {
 func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int, string) {
 	t.policyMu.Lock()
 	askMode := t.access == "ask"
+	status, msg := t.checkLocked()
 	t.policyMu.Unlock()
+	if status != 0 {
+		// Do not bother the owner with a request that cannot be paid or served.
+		return status, msg
+	}
 	if askMode {
 		if status, msg := t.askOwner(ctx, r); status != 0 {
 			return status, msg
@@ -534,6 +539,18 @@ func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int
 	}
 	t.policyMu.Lock()
 	defer t.policyMu.Unlock()
+	if status, msg := t.checkLocked(); status != 0 {
+		return status, msg
+	}
+	t.allowed++
+	t.spent += t.price
+	entry.Cost = t.price
+	return 0, ""
+}
+
+// checkLocked returns a refusal when the budget or a cap is used up. Caller
+// holds policyMu.
+func (t *tunnel) checkLocked() (int, string) {
 	if t.maxReqs > 0 && t.allowed >= t.maxReqs {
 		return http.StatusTooManyRequests, fmt.Sprintf("request limit reached: this tunnel sells %d requests", t.maxReqs)
 	}
@@ -543,9 +560,6 @@ func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int
 	if t.budget > 0 && t.spent+t.price > t.budget {
 		return http.StatusPaymentRequired, fmt.Sprintf("payment required: %d credits left, this request costs %d credits", t.budget-t.spent, t.price)
 	}
-	t.allowed++
-	t.spent += t.price
-	entry.Cost = t.price
 	return 0, ""
 }
 

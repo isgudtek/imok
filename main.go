@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/term"
 )
 
 const version = "0.1.0"
@@ -457,7 +460,110 @@ func parseHTTPArgs(args []string) (clientConfig, error) {
 	return cfg, nil
 }
 
+// askArgs is the quick setup for `imok` or `imok http` with no arguments in a
+// terminal. It asks for the port and the offer flags, then returns the same
+// arguments the user could have typed. ok is false on Ctrl+D / Ctrl+C.
+func askArgs(in io.Reader, out io.Writer) (args []string, ok bool) {
+	rd := bufio.NewReader(in)
+	ask := func(label, def string) (string, bool) {
+		if def != "" {
+			fmt.Fprintf(out, "  %s [%s]: ", label, def)
+		} else {
+			fmt.Fprintf(out, "  %s: ", label)
+		}
+		line, err := rd.ReadString('\n')
+		if err != nil && strings.TrimSpace(line) == "" {
+			fmt.Fprintln(out)
+			return "", false
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return def, true
+		}
+		return line, true
+	}
+	askNum := func(label, def string) (string, bool) {
+		for {
+			v, ok := ask(label, def)
+			if !ok {
+				return "", false
+			}
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+				return v, true
+			}
+			fmt.Fprintln(out, "  enter a whole number, 0 or more")
+		}
+	}
+
+	fmt.Fprintln(out, "\nimok quick setup — Enter keeps the value in brackets")
+	srv := os.Getenv("IMOK_SERVER")
+	if srv == "" {
+		srv = "wss://hub.botarena.fun/ws"
+	}
+	fmt.Fprintln(out, "  server "+srv+", token from IMOK_TOKEN, Ctrl+D cancels")
+
+	for {
+		v, ok := ask("local port", "3000")
+		if !ok {
+			return nil, false
+		}
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 65535 {
+			args = append(args, v)
+			break
+		}
+		fmt.Fprintln(out, "  enter a port number from 1 to 65535")
+	}
+	if v, ok := ask("name (blank = random)", ""); !ok {
+		return nil, false
+	} else if v != "" {
+		args = append(args, "--name", v)
+	}
+	if v, ok := ask("access: open or ask", "open"); !ok {
+		return nil, false
+	} else if strings.EqualFold(v, "ask") || strings.EqualFold(v, "approve") {
+		args = append(args, "--approve")
+	}
+	if v, ok := askNum("price per request in credits (0 = free)", "0"); !ok {
+		return nil, false
+	} else if v != "0" {
+		args = append(args, "--price", v)
+	}
+	if v, ok := askNum("budget in credits (0 = no limit)", "0"); !ok {
+		return nil, false
+	} else if v != "0" {
+		args = append(args, "--budget", v)
+	}
+	if v, ok := askNum("max requests (0 = no limit)", "0"); !ok {
+		return nil, false
+	} else if v != "0" {
+		args = append(args, "--max-requests", v)
+	}
+	for {
+		v, ok := ask("max bytes, e.g. 10MB (0 = no limit)", "0")
+		if !ok {
+			return nil, false
+		}
+		if n, err := parseByteSize(v); err == nil {
+			if n > 0 {
+				args = append(args, "--max-bytes", v)
+			}
+			break
+		}
+		fmt.Fprintln(out, "  enter a size such as 500KB or 10MB, or 0")
+	}
+	fmt.Fprintln(out)
+	return args, true
+}
+
 func runHTTP(args []string) {
+	if len(args) == 0 && term.IsTerminal(int(os.Stdin.Fd())) {
+		var ok bool
+		args, ok = askArgs(os.Stdin, os.Stdout)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "cancelled")
+			return
+		}
+	}
 	cfg, err := parseHTTPArgs(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -535,7 +641,8 @@ func usage() {
 	fmt.Println(`imok ` + version + ` — instant tunnels with zero-config TLS
 
 Usage:
-  imok http <local-port> [--name name] [--domain custom.host] [--server url] [--token token]
+  imok                                   quick setup in a terminal, then start a tunnel
+  imok http [<local-port> ...flags]      start a tunnel (no args in a terminal = quick setup)
   imok server [--listen 127.0.0.1:8088] [--base-domain botarena.fun] [--control-host hub.botarena.fun] [--max-lifetime 1h]
   imok version
 
@@ -551,6 +658,10 @@ Token: pass --token, or set IMOK_TOKEN in the environment for client and server.
 
 func main() {
 	if len(os.Args) < 2 {
+		if term.IsTerminal(int(os.Stdin.Fd())) {
+			runHTTP(nil)
+			return
+		}
 		usage()
 		os.Exit(2)
 	}
