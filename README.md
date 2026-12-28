@@ -7,6 +7,8 @@ Instant public URLs for localhost. One Go binary. No account. Any subdomain gets
   → https://myapp.botarena.fun -> http://127.0.0.1:3000
 ```
 
+Want your own copy with your own domain? Jump to [Install your own copy](#install-your-own-copy-self-host).
+
 ## Why this is better than ngrok / Cloudflare Tunnel / Pinggy
 
 | | imok | ngrok | Cloudflare Tunnel | Pinggy |
@@ -99,21 +101,116 @@ curl -H 'Host: demo1.botarena.fun' http://127.0.0.1:8088/
 curl -H 'Host: hub.botarena.fun' http://127.0.0.1:8088/requests.json
 ```
 
-## Deploy on the VPS (Caddy in front)
+## Install your own copy (self-host)
 
-1. Build for Linux: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o imok-server .`
-2. Copy the binary to `/root/imok-tunnel/imok-server`.
-3. Run it as `imok-tunnel.service` on `172.18.0.1:8088` (Docker bridge gateway, reachable by Caddy, not public). Template: `deploy/imok-tunnel.service`. Replace `example.com` with your domain and set your own `IMOK_TOKEN`.
-4. Caddyfile: `deploy/Caddyfile` (wildcard block). Replace `example.com` with your domain.
+You get your own tunnel service with your own domain, free subdomains, and wildcard HTTPS. This is a copy of our server, with our names and secrets left out.
+
+**You need:**
+- A Linux server with a public IP (1 vCPU, 1 GB RAM is enough for tests).
+- One domain where you can edit DNS records. Cloudflare is the easy path (free plan is fine).
+- Ports 80 and 443 open on the server.
+- Go 1.26+ to build, and Docker (optional, for Caddy).
+
+In the steps below, replace `example.com` with your domain and `203.0.113.10` with your server IP.
+
+### 1. Point DNS at your server
+
+Add three `A` records in your DNS panel:
+
+| Type | Name | Value |
+|---|---|---|
+| A | `example.com` | `203.0.113.10` |
+| A | `hub.example.com` | `203.0.113.10` |
+| A | `*` | `203.0.113.10` |
+
+`*` covers every tunnel name. `hub` is the control and inspector host. Orange cloud (proxy) is fine. The wildcard certificate is issued with DNS-01, so no HTTP challenge is needed.
+
+### 2. Make a Cloudflare API token
+
+Cloudflare dashboard → My Profile → API Tokens → Create Token → Edit zone DNS template. Give it:
+- `Zone` → `Zone` → `Read`
+- `Zone` → `DNS` → `Edit`
+
+Limit it to your one zone. Copy the token value.
+
+### 3. Build the server and client
+
+```sh
+# on your machine or on the server (needs Go 1.26+)
+git clone https://github.com/isgudtek/imok.git
+cd imok
+# Linux server build
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o imok-server .
+# client build for the machine you work on
+GOOS=darwin GOARCH=arm64 go build -o imok .   # or just: go build -o imok .
+```
+
+Copy the server binary to the server:
+
+```sh
+scp imok-server root@203.0.113.10:/opt/imok/imok-server
+```
+
+### 4. Install and start the server service
+
+On the server:
+
+```sh
+mkdir -p /opt/imok
+# edit the unit: set your domain, your gateway IP (see step 5) and your own token
+nano /opt/imok/imok-tunnel.service   # copy from deploy/imok-tunnel.service
+cp /opt/imok/imok-tunnel.service /etc/systemd/system/imok-tunnel.service
+systemctl daemon-reload
+systemctl enable --now imok-tunnel.service
+systemctl status imok-tunnel.service --no-pager
+```
+
+The unit listens on the Docker bridge gateway (for example `172.18.0.1:8088`), not on the public interface. Caddy reaches it there. Set `Environment=IMOK_TOKEN=...` to the shared token you choose. Clients must use the same token. Leave `--max-lifetime 1h` for free-plan sessions, or set `0` for no limit.
+
+### 5. Start Caddy for wildcard HTTPS
+
+Caddy terminates TLS for `*.example.com` and forwards to the server. The image below already includes the Cloudflare DNS module.
+
+```sh
+# pick the gateway IP first (use it in the unit and in Caddyfile instead of 172.18.0.1)
+docker network create imok >/dev/null 2>&1 || true
+docker network inspect imok --format '{{(index .IPAM.Config 0).Gateway}}'
+
+# edit deploy/Caddyfile: replace example.com and 172.18.0.1 if your gateway differs
+docker run -d --name caddy --network imok --restart unless-stopped \
+  -p 80:80 -p 443:443 -p 443:443/udp \
+  -e CF_API_TOKEN=<your-cloudflare-api-token> \
+  -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+  -v caddy_data:/data -v caddy_config:/config \
+  slothcroissant/caddy-cloudflaredns
+
+docker logs caddy --tail 20   # wait for "certificate obtained successfully"
+```
+
+If you run Caddy directly on the host instead (built with `xcaddy build --with github.com/caddy-dns/cloudflare`), set the unit to `--listen 127.0.0.1:8088` and `reverse_proxy 127.0.0.1:8088` in the Caddyfile.
 
 Do not add a separate site block for single tunnel names next to the wildcard: Caddy then fails TLS for those names.
 
-5. DNS: one record `*` type `A` to the VPS IP. It may be Proxied (orange cloud); the wildcard certificate also covers the origin hop. Explicit records for `demo`, `teddy`, `bratsche` stay in front and keep using sish.
-6. Cloudflare API token in `/root/frp-tunnel/.env` as `CF_API_TOKEN`: permissions `Zone:Zone:Read` and `Zone:DNS:Edit` for `botarena.fun`. Use the `slothcroissant/caddy-cloudflaredns` image. After changing `.env`, run `docker compose up -d --force-recreate caddy`.
-7. Test:
-   - `./imok http 3000 --name hello --server wss://hub.botarena.fun/ws --token <token>`
-   - `curl https://hello.botarena.fun/`
-   - `https://hub.botarena.fun/` shows the inspector.
+### 6. Test your copy
+
+On the machine where the client binary is:
+
+```sh
+# terminal 1: any local app
+python3 -m http.server 3000
+
+# terminal 2: open your tunnel
+./imok http 3000 --name hello --server wss://hub.example.com/ws --token <your-shared-token>
+
+# terminal 3
+curl https://hello.example.com/
+```
+
+The client prints the URL, a QR code, the live request log and the time left. The inspector at `https://hub.example.com/` lists open tunnels and their last requests.
+
+### Upgrade later
+
+Build the new server binary, copy it to `/opt/imok/imok-server.new`, then `mv /opt/imok/imok-server.new /opt/imok/imok-server && systemctl restart imok-tunnel`. Do not copy over a running binary.
 
 ### Certificates at scale
 
