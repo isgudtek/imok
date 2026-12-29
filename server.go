@@ -96,14 +96,12 @@ type tunnel struct {
 	tasks    map[uint64]chan decisionMsg
 	askSeq   atomic.Uint64
 
-	// Stripe paywall state (guarded by policyMu): restricted key, currency,
-	// price of one credit in cents, visitor passes (imok_pass_... -> credits
-	// left) and the Stripe session ids already redeemed for a pass.
-	stripeKey    string
-	currency     string
-	unitCents    int
-	passes       map[string]int64
-	usedSessions map[string]bool
+	// Stripe paywall state (guarded by policyMu): restricted key, currency
+	// and price of one credit in cents. Visitor passes and redeemed Stripe
+	// session ids live in the Server-wide passStore.
+	stripeKey string
+	currency  string
+	unitCents int
 
 	// Policy locks and audit data for this session.
 	token           string
@@ -143,6 +141,7 @@ type Server struct {
 	// Shop token store (nil = legacy single-token mode), anonymous sandbox
 	// creations per hour, and the optional compliance audit log.
 	tokens         *tokenStore
+	passes         *passStore
 	sandboxPerHour int
 	sandboxLimiter *countLimiter
 	audit          *auditLogger
@@ -165,6 +164,7 @@ func NewServer(baseDomain, controlHost, publicScheme, token string, logger *log.
 	if publicScheme == "" {
 		publicScheme = "https"
 	}
+	passes, _ := openPassStore("")
 	return &Server{
 		baseDomain:     strings.ToLower(baseDomain),
 		controlHost:    strings.ToLower(controlHost),
@@ -176,6 +176,7 @@ func NewServer(baseDomain, controlHost, publicScheme, token string, logger *log.
 		rateBurst:      10,
 		maxConcurrent:  32,
 		limiter:        newIPLimiter(),
+		passes:         passes,
 		sandboxPerHour: 5,
 		sandboxLimiter: newCountLimiter(),
 		tunnels:        map[string]*tunnel{},
@@ -634,8 +635,6 @@ func (t *tunnel) setPolicy(p policyMsg) {
 	t.stripeKey = stripeKey
 	t.currency = currency
 	t.unitCents = unitCents
-	t.passes = map[string]int64{}
-	t.usedSessions = map[string]bool{}
 	t.policyMu.Unlock()
 }
 
@@ -793,11 +792,12 @@ func (t *tunnel) resolveAsk(dm decisionMsg) {
 // for the visitor and the audit decision.
 func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int, string, string) {
 	pass := passFromRequest(r)
+	host := entry.Host
 	t.policyMu.Lock()
 	askMode := t.access == "ask"
 	status, msg, decision := t.checkLocked()
 	if status == 0 && t.stripeKey != "" && t.price > 0 {
-		if rem, ok := t.passes[pass]; pass == "" || !ok || rem < t.price {
+		if !t.server.passes.hasCredits(host, pass, t.price) {
 			status, msg, decision = http.StatusPaymentRequired, paywallMsg, auditDecisionFunds
 		}
 	}
@@ -823,16 +823,46 @@ func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int
 	}
 	paywalled := t.stripeKey != "" && t.price > 0
 	if paywalled {
-		rem, ok := t.passes[pass]
-		if pass == "" || !ok || rem < t.price {
+		ok, err := t.server.passes.deduct(host, pass, t.price)
+		if err != nil {
+			t.server.logger.Printf("pass deduction failed for %s: %v", host, err)
+			return http.StatusInternalServerError, "could not save pass", auditDecisionDeny
+		}
+		if !ok {
 			return http.StatusPaymentRequired, paywallMsg, auditDecisionFunds
 		}
-		t.passes[pass] = rem - t.price
 	}
 	t.allowed++
 	t.spent += t.price
 	entry.Cost = t.price
 	return 0, "", decision
+}
+
+// refundFailedRequest returns the charged credits to the visitor's pass when
+// a two-way request on a Stripe-paywalled tunnel fails before the local app
+// delivers an answer (offline, timeout, tunnel error or a 5xx response).
+// One-way diode requests keep the charge: the 202 was accepted at the edge.
+func (t *tunnel) refundFailedRequest(host string, pass string, entry *reqLog) {
+	if entry.Cost <= 0 || pass == "" || t.isOneWay() {
+		return
+	}
+	info := t.payInfo()
+	if info.key == "" || info.price <= 0 {
+		return
+	}
+	amount := entry.Cost
+	if err := t.server.passes.refund(host, pass, amount); err != nil {
+		t.server.logger.Printf("pass refund failed for %s: %v", host, err)
+		return
+	}
+	t.policyMu.Lock()
+	if t.spent >= amount {
+		t.spent -= amount
+	} else {
+		t.spent = 0
+	}
+	t.policyMu.Unlock()
+	entry.Cost = 0
 }
 
 // ---- Stripe paywall: visitor passes, 402 page and /_imok routes ----
@@ -990,10 +1020,7 @@ func (t *tunnel) handleUnlock(w http.ResponseWriter, r *http.Request, host strin
 		t.deny(w, r, host, entry, start, http.StatusBadRequest, "this tunnel has no paywall", auditDecisionDeny)
 		return
 	}
-	t.policyMu.Lock()
-	redeemed := t.usedSessions[sid]
-	t.policyMu.Unlock()
-	if redeemed {
+	if t.server.passes.sessionRedeemed(sid) {
 		t.deny(w, r, host, entry, start, http.StatusConflict, "this checkout session was already redeemed", auditDecisionDeny)
 		return
 	}
@@ -1012,15 +1039,16 @@ func (t *tunnel) handleUnlock(w http.ResponseWriter, r *http.Request, host strin
 		t.deny(w, r, host, entry, start, http.StatusInternalServerError, "could not create pass", auditDecisionDeny)
 		return
 	}
-	t.policyMu.Lock()
-	if t.usedSessions[sid] {
-		t.policyMu.Unlock()
+	ok, err := t.server.passes.redeem(host, sid, pass, int64(credits))
+	if err != nil {
+		t.server.logger.Printf("pass save failed for %s: %v", host, err)
+		t.deny(w, r, host, entry, start, http.StatusInternalServerError, "could not save pass", auditDecisionDeny)
+		return
+	}
+	if !ok {
 		t.deny(w, r, host, entry, start, http.StatusConflict, "this checkout session was already redeemed", auditDecisionDeny)
 		return
 	}
-	t.passes[pass] = int64(credits)
-	t.usedSessions[sid] = true
-	t.policyMu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     "imok_pass",
@@ -1451,10 +1479,12 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 	t.up.Add(int64(reqBuf.Len()))
 	dbg("server: request %s %s host=%s stream=%d reqbytes=%d", method, path, host, id, reqBuf.Len())
 	if err := t.send(r.Context(), frameNew, id, nil); err != nil {
+		t.refundFailedRequest(host, passFromRequest(r), &entry)
 		t.deny(w, r, host, &entry, start, http.StatusBadGateway, "tunnel offline", auditDecisionDeny)
 		return
 	}
 	if err := t.sendData(id, reqBuf.Bytes()); err != nil {
+		t.refundFailedRequest(host, passFromRequest(r), &entry)
 		t.deny(w, r, host, &entry, start, http.StatusBadGateway, "tunnel write failed", auditDecisionDeny)
 		return
 	}
@@ -1500,12 +1530,19 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 	resp, err := http.ReadResponse(bufio.NewReader(sr), r)
 	if err != nil {
 		dbg("server: read response failed for stream %d: %v", id, err)
+		t.refundFailedRequest(host, passFromRequest(r), &entry)
 		t.finishLog(entry, start, http.StatusBadGateway, 0)
 		http.Error(w, "tunnel error: "+err.Error(), http.StatusBadGateway)
 		t.auditRequest(r, host, auditRequestDeny, http.StatusBadGateway, auditDecisionDeny, entry.Cost, bytesIn, 0)
 		return
 	}
 	defer resp.Body.Close()
+
+	// A 5xx answer from the local app means the visitor did not get service:
+	// refund the pass credits (two-way Stripe paywall only).
+	if resp.StatusCode >= 500 {
+		t.refundFailedRequest(host, passFromRequest(r), &entry)
+	}
 
 	removeHopHeaders(resp.Header)
 	for k, vv := range resp.Header {

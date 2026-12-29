@@ -19,7 +19,7 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "0.4.0"
+const version = "0.4.1"
 
 var debugOn = os.Getenv("IMOK_DEBUG") != ""
 
@@ -346,6 +346,7 @@ func runServer(args []string) {
 	rateBurst := fs.Int("rate-burst", 10, "burst size for --rate-limit")
 	maxConcurrent := fs.Int("max-concurrent", 32, "open visitor requests per tunnel (0 = off)")
 	tokensFile := fs.String("tokens-file", os.Getenv("IMOK_TOKENS_FILE"), "JSON file with sold token records (empty = legacy single-token mode)")
+	passesFile := fs.String("passes-file", os.Getenv("IMOK_PASSES_FILE"), "JSON file with visitor passes and redeemed Stripe sessions (empty = memory only)")
 	sandboxPerHour := fs.Int("sandbox-per-hour", 5, "anonymous sandbox tunnel creations per client IP per hour (0 = off)")
 	auditLog := fs.String("audit-log", os.Getenv("IMOK_AUDIT_LOG"), "append-only JSONL compliance log path (empty = off)")
 	fs.Parse(args)
@@ -367,6 +368,13 @@ func runServer(args []string) {
 			logger.Fatalf("token store: %v", err)
 		}
 		srv.tokens = store
+	}
+	if *passesFile != "" {
+		ps, err := openPassStore(*passesFile)
+		if err != nil {
+			logger.Fatalf("pass store: %v", err)
+		}
+		srv.passes = ps
 	}
 	if *auditLog != "" {
 		al, err := openAuditLog(*auditLog)

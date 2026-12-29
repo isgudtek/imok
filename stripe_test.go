@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -585,5 +587,227 @@ func TestStripePayRateLimited(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "rk_test_limitkey") {
 		t.Error("audit log leaks the Stripe key")
+	}
+}
+
+// paidPass runs /_imok/pay and /_imok/unlock on host and returns the minted
+// pass and the redeemed Stripe session id. The mock marks sessions paid on
+// creation, so unlock succeeds. The tunnel policy must use budget 20.
+func paidPass(t *testing.T, ts *httptest.Server, host string) (pass, sid string) {
+	t.Helper()
+	r := getNoFollow(t, ts.URL, host, "/_imok/pay", nil)
+	if r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("pay: %d, want 303 (%s)", r.StatusCode, bodyText(t, r))
+	}
+	loc := r.Header.Get("Location")
+	sid = loc[strings.LastIndex(loc, "/")+1:]
+	if !strings.HasPrefix(sid, "cs_test_") {
+		t.Fatalf("pay Location = %q, no session id", loc)
+	}
+	r = doReq(t, "GET", ts.URL, host, "/_imok/unlock?session_id="+sid, "", map[string]string{"Accept": "application/json"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("unlock %s: %d (%s)", sid, r.StatusCode, bodyText(t, r))
+	}
+	var out struct {
+		Pass    string `json:"pass"`
+		Credits int    `json:"credits"`
+	}
+	if err := json.Unmarshal([]byte(bodyText(t, r)), &out); err != nil {
+		t.Fatalf("unlock JSON: %v", err)
+	}
+	if out.Pass == "" || out.Credits != 20 {
+		t.Fatalf("unlock = %+v, want pass and 20 credits", out)
+	}
+	return out.Pass, sid
+}
+
+// TestStripePassPersistsAcrossReconnectAndReload verifies that a visitor pass
+// survives a tunnel reconnect on the same host and a server reload from
+// --passes-file, and that a redeemed Stripe session id cannot be replayed.
+func TestStripePassPersistsAcrossReconnectAndReload(t *testing.T) {
+	newMockStripe(t)
+	passesFile := filepath.Join(t.TempDir(), "passes.json")
+	policy := policyMsg{Price: 2, Budget: 20, StripeKey: "rk_test_passkey", Currency: "eur", UnitCents: 100}
+	withPassStore := func(s *Server) {
+		ps, err := openPassStore(passesFile)
+		if err != nil {
+			t.Fatalf("openPassStore: %v", err)
+		}
+		s.passes = ps
+	}
+
+	srv1, ts1 := newTestServer(t, withPassStore)
+	fc1, acc := dialAccepted(t, ts1, registerMsg{Token: "testtoken", Name: "stripepass", Policy: policy}, true, okResponse("first"))
+	host := acc.Host
+	pass, sid := paidPass(t, ts1, host)
+	if got := srv1.passes.balance(host, pass); got != 20 {
+		t.Fatalf("balance after mint = %d, want 20", got)
+	}
+
+	// Spend one request on the first tunnel connection.
+	r := doReq(t, "GET", ts1.URL, host, "/one", "", map[string]string{"Authorization": "Bearer " + pass})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("first paid request: %d, want 200", r.StatusCode)
+	}
+	bodyText(t, r)
+	if got := srv1.passes.balance(host, pass); got != 18 {
+		t.Fatalf("balance after one request = %d, want 18", got)
+	}
+
+	// The pass file is written atomically with mode 0600.
+	st, err := os.Stat(passesFile)
+	if err != nil {
+		t.Fatalf("stat passes file: %v", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0600 {
+		t.Errorf("passes file mode = %o, want 600", perm)
+	}
+
+	// Close the tunnel and reconnect the same host: the pass still works.
+	fc1.conn.CloseNow()
+	deadlineWait(t, func() bool {
+		srv1.mu.Lock()
+		defer srv1.mu.Unlock()
+		return srv1.tunnels[host] == nil
+	})
+	fc2, acc2 := dialAccepted(t, ts1, registerMsg{Token: "testtoken", Name: "stripepass", Policy: policy}, true, okResponse("second"))
+	if acc2.Host != host {
+		t.Fatalf("reconnected host = %q, want %q", acc2.Host, host)
+	}
+	r = doReq(t, "GET", ts1.URL, host, "/two", "", map[string]string{"Cookie": "imok_pass=" + pass})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("request after reconnect: %d, want 200", r.StatusCode)
+	}
+	if got := bodyText(t, r); got != "second" {
+		t.Errorf("body after reconnect = %q, want second", got)
+	}
+	if got := srv1.passes.balance(host, pass); got != 16 {
+		t.Fatalf("balance after reconnect = %d, want 16", got)
+	}
+	r = doReq(t, "GET", ts1.URL, host, "/_imok/unlock?session_id="+sid, "", nil)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("replay after reconnect: %d, want 409", r.StatusCode)
+	}
+	bodyText(t, r)
+
+	// Stop the first server and start a fresh one from the same passes file:
+	// the remaining credits and the redeemed session id both survive.
+	fc2.conn.CloseNow()
+	ts1.Close()
+	srv2, ts2 := newTestServer(t, withPassStore)
+	if srv2 == srv1 {
+		t.Fatal("reload reused the same server")
+	}
+	fc3, acc3 := dialAccepted(t, ts2, registerMsg{Token: "testtoken", Name: "stripepass", Policy: policy}, true, okResponse("after-reload"))
+	t.Cleanup(func() { fc3.conn.CloseNow() })
+	if acc3.Host != host {
+		t.Fatalf("reloaded host = %q, want %q", acc3.Host, host)
+	}
+	r = doReq(t, "GET", ts2.URL, host, "/three", "", map[string]string{"Authorization": "Bearer " + pass})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("request after reload: %d, want 200", r.StatusCode)
+	}
+	if got := bodyText(t, r); got != "after-reload" {
+		t.Errorf("body after reload = %q, want after-reload", got)
+	}
+	if got := srv2.passes.balance(host, pass); got != 14 {
+		t.Fatalf("balance after reload = %d, want 14", got)
+	}
+	r = doReq(t, "GET", ts2.URL, host, "/_imok/unlock?session_id="+sid, "", nil)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("replay after reload: %d, want 409", r.StatusCode)
+	}
+	bodyText(t, r)
+}
+
+// TestStripeRefundOnLocalFailure verifies that a 5xx answer or an offline
+// tunnel refunds the charged credits in two-way mode, while a one-way diode
+// request keeps the charge.
+func TestStripeRefundOnLocalFailure(t *testing.T) {
+	newMockStripe(t)
+	srv, ts := newTestServer(t, nil)
+	policy := policyMsg{Price: 2, Budget: 20, StripeKey: "rk_test_refundkey", Currency: "eur", UnitCents: 100}
+
+	// 500 response from the local app.
+	resp500 := "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
+	_, acc := dialAccepted(t, ts, registerMsg{Token: "testtoken", Name: "refund500", Policy: policy}, true, resp500)
+	host := acc.Host
+	pass, _ := paidPass(t, ts, host)
+	r := doReq(t, "GET", ts.URL, host, "/fail500", "", map[string]string{"Authorization": "Bearer " + pass})
+	if r.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("local 500: %d, want 500", r.StatusCode)
+	}
+	if got := bodyText(t, r); got != "bad" {
+		t.Errorf("local 500 body = %q, want bad", got)
+	}
+	if got := srv.passes.balance(host, pass); got != 20 {
+		t.Errorf("balance after local 500 = %d, want 20 (refund)", got)
+	}
+	if got := r.Header.Get("X-Imok-Cost"); got != "" {
+		t.Errorf("X-Imok-Cost on refunded 500 = %q, want empty", got)
+	}
+
+	// Offline local app: the tunnel closes while the request waits, so the
+	// visitor gets 502 and the credits come back.
+	fc, acc2 := dialAccepted(t, ts, registerMsg{Token: "testtoken", Name: "refund502", Policy: policy}, false, "")
+	host2 := acc2.Host
+	pass2, _ := paidPass(t, ts, host2)
+	statusCh := make(chan int, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest("GET", ts.URL+"/offline", nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Host = host2
+		req.Header.Set("Authorization", "Bearer "+pass2)
+		c := &http.Client{Timeout: 5 * time.Second}
+		resp, err := c.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		statusCh <- resp.StatusCode
+	}()
+	deadlineWait(t, func() bool {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		for _, b := range fc.requests {
+			if bytes.Contains(b.Bytes(), []byte("\r\n\r\n")) {
+				return true
+			}
+		}
+		return false
+	})
+	fc.conn.CloseNow()
+	select {
+	case err := <-errCh:
+		t.Fatalf("offline request failed: %v", err)
+	case got := <-statusCh:
+		if got != http.StatusBadGateway {
+			t.Fatalf("offline local app: %d, want 502", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("offline request timed out")
+	}
+	if got := srv.passes.balance(host2, pass2); got != 20 {
+		t.Errorf("balance after offline 502 = %d, want 20 (refund)", got)
+	}
+
+	// One-way diode mode keeps the charge: 202 was accepted at the edge.
+	diodePolicy := policy
+	diodePolicy.OneWay = true
+	_, accD := dialAccepted(t, ts, registerMsg{Token: "testtoken", Name: "refunddiode", Policy: diodePolicy}, false, "")
+	passD, _ := paidPass(t, ts, accD.Host)
+	r = doReq(t, "GET", ts.URL, accD.Host, "/diode", "", map[string]string{"Authorization": "Bearer " + passD})
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("diode request: %d, want 202", r.StatusCode)
+	}
+	bodyText(t, r)
+	if got := srv.passes.balance(accD.Host, passD); got != 18 {
+		t.Errorf("balance after diode 202 = %d, want 18 (no refund)", got)
 	}
 }

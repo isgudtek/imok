@@ -70,6 +70,7 @@ Flags:
 - `--control-host` host for control and inspector (default `control.<base-domain>`)
 - `--token` optional shared secret; when set, clients must pass `--token` (or set `IMOK_TOKEN`). The deploy sets it in the systemd unit.
 - `--max-lifetime` close each tunnel after this duration, e.g. `1h` (default 0 = no limit). The deploy uses `1h` (free plan session). The client shows the time left, stops when the limit is reached, and does not reconnect.
+- `--passes-file` JSON file for visitor passes and redeemed Stripe sessions (or `IMOK_PASSES_FILE`; default empty = memory only). Writes are atomic with mode 0600. With this flag, paid credits and single-use session ids survive tunnel reconnects and server restarts.
 - `--public-scheme` scheme printed in URLs (default `https`)
 
 ## Run the client
@@ -183,8 +184,13 @@ How it works:
   masked in `GET /api/tokens` like the token itself, unless `?reveal=1`. It is
   never written to the audit log, the inspector or `requests.json`.
 - A request to a paywalled tunnel needs a visitor pass: `Authorization: Bearer
-  imok_pass_...` or the `imok_pass` cookie. The server keeps a pass → credits
-  left table and a set of already-redeemed Stripe session ids per tunnel.
+  imok_pass_...` or the `imok_pass` cookie. The server keeps a server-wide pass
+  store: passes are keyed by tunnel host + pass token, so they work again when
+  the same host reconnects; redeemed Stripe session ids are global keys, so a
+  session id cannot be replayed on any tunnel or after a restart. With
+  `--passes-file` (or `IMOK_PASSES_FILE`) the store is saved atomically (mode
+  0600) on every mint, deduction and refund; without it the store is in memory
+  only.
 - No pass, or too few credits left → `402 Payment Required`:
   - API callers (`Accept: application/json` or `X-Imok-Format: json`):
     `{"error":"payment_required","price":N,"pay_url":"https://<host>/_imok/pay"}`
@@ -195,6 +201,12 @@ How it works:
   `audit.jsonl`, with `cost`). When the pass runs out, the visitor gets `402`
   again. With a Stripe key, `--budget` only sizes the credit pack; it does not
   cap total sales, because each pass is paid for separately.
+- Refund on failed service: on a two-way paywalled tunnel, if the local app is
+  offline, times out, the tunnel fails before an answer, or the local app
+  returns a `5xx`, the server adds `price` credits back to that visitor's pass
+  and omits `X-Imok-Cost` / the metered cost. One-way diode requests keep the
+  charge, because the `202 Accepted` was delivered at the edge. The refund is
+  saved to `--passes-file` too.
 - `GET /_imok/pay` on the tunnel host creates a Stripe Checkout Session for a
   credit pack of `max(budget, price*10)` credits:
   `mode=payment`, one line item with `unit_amount = credits * unitCents`,
@@ -202,9 +214,10 @@ How it works:
   `success_url=https://<host>/_imok/unlock?session_id={CHECKOUT_SESSION_ID}`,
   `cancel_url=https://<host>/`. The visitor gets `303 See Other` to Stripe.
 - `GET /_imok/unlock?session_id=...` asks Stripe for that session and checks
-  `payment_status == "paid"`. A session id can be redeemed only once: a replay
-  gets `409 Conflict`. On success the server mints `imok_pass_<48 hex>`, puts
-  the credits into the pass table, sets the cookie
+  `payment_status == "paid"`. A session id can be redeemed only once (globally,
+  across reconnects, tunnels and restarts with `--passes-file`): a replay
+  gets `409 Conflict`. On success the server mints `imok_pass_<48 hex>`, adds
+  the credits to the pass store, sets the cookie
   `imok_pass=...; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400` and
   returns the pass: JSON (`{"pass":"imok_pass_...","credits":N,"price":N}`)
   for API callers, or a dark HTML page with the token for browsers.
@@ -637,7 +650,8 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 | `tokens_api.go` | `/api/tokens` create/list/revoke and live-session kick |
 | `audit.go` | append-only JSONL compliance log |
 | `stripe.go` | Stripe Checkout client (stdlib only): create and verify sessions |
-| `stripe_test.go` | mock Stripe server: 402 HTML/JSON, pay redirect, unlock, replay, pass use, record precedence |
+| `passes.go` | server-wide pass store, atomic JSON file, deduction/refund, session redemption |
+| `stripe_test.go` | mock Stripe server: 402 HTML/JSON, pay redirect, unlock, replay, pass use, record precedence, reconnect/reload persistence, refunds |
 | `limiter.go` | per-IP token bucket, hourly sandbox counter, visitor IP lookup |
 | `protocol.go` | frame types and JSON messages (server side) |
 | `stream.go` | queued reader for one stream |
@@ -660,7 +674,7 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 - Flood limits: per visitor IP per tunnel (`--rate-limit`, `--rate-burst`, default 5/s burst 10) and open requests per tunnel (`--max-concurrent`, default 32). Refused requests count toward the rate limit.
 - Each tunnel session is closed after `--max-lifetime` (free plan: 1 hour; sandbox: 15 minutes). A new tunnel gets a new session.
 - Offer flags are enforced on the server, so a visitor cannot skip them. `--approve` uses the client's terminal as the answer channel; the visitor sees only `403` until the owner answers. The approval answer channel is the tunnel owner's client, not a browser page; add SSO and an approval page later.
-- Credits (`--price`, `--budget`) without `--stripe-key` are a counter only. With `--stripe-key` the `402` is a real Stripe Checkout paywall: visitor passes (`imok_pass_...`, per tunnel, credits in memory) and single-use Stripe session ids. Passes are lost when the tunnel closes or the server restarts (the buyer paid; no refund/ledger yet). Stripe calls use a restricted key and never appear in logs or audit lines.
+- Credits (`--price`, `--budget`) without `--stripe-key` are a counter only. With `--stripe-key` the `402` is a real Stripe Checkout paywall: visitor passes (`imok_pass_...`, keyed by tunnel host + pass) and single-use Stripe session ids (global). Passes survive tunnel reconnects on the same host; with `--passes-file` (`IMOK_PASSES_FILE`) they and the redeemed session ids also survive server restarts, in an atomic 0600 JSON file. Without that flag they live in memory only and are lost on restart. Failed two-way requests refund pass credits when the local app is offline, times out or returns `5xx`; one-way diode requests keep the charge. There is no Stripe refund, ledger or webhook check. Stripe calls use a restricted key and never appear in logs or audit lines; the pass file holds pass tokens like the token store, so treat it as a secret.
 - Names are first-come while no tunnel with that name is online. The shared token can claim any free name; add per-user tokens tied to vanity domains (a token store and admin API are planned).
 - Custom domains are accepted when DNS already points at the VPS and the client registered the host; add TXT verification for stricter ownership.
 - Caps are totals per tunnel session (`--max-requests`, `--max-bytes`). Flood limits are in memory per server process and reset on restart.

@@ -1,9 +1,9 @@
 # imok tunnel — audit report
 
 Date: 2026-12-29
-Version: 0.4.0
+Version: 0.4.1
 Repo: https://github.com/isgudtek/imok (public, branch `main`)
-Release: `v0.4.0` (`imok-linux-amd64`, `imok-darwin-arm64`)
+Release: not published yet (last release: `v0.4.0`)
 Live service: `*.botarena.fun` (operator VPS; details not in this repo)
 
 This file describes the software as it is now. No secrets, IP addresses or
@@ -42,9 +42,10 @@ Offers on top of the plain tunnel:
 - **Go SDK** (`imok/pkg/imok`) and **MCP server** (`imok mcp`, 3 tools).
 
 The server enforces all of it; the client only reports and answers. No
-database: state is in memory plus the token JSON file and the audit JSONL file.
+database: state is in memory plus the optional token JSON file, pass JSON file
+(`--passes-file`) and audit JSONL file.
 
-## 2. Features in 0.4.0
+## 2. Features in 0.4.1 (0.4.0 base)
 
 ### Milestone 1 — persistent per-user token store and shop admin API
 
@@ -152,11 +153,11 @@ database: state is in memory plus the token JSON file and the audit JSONL file.
 
 ### Milestone 5 (0.4.0) — visitor passes and the 402 edge paywall
 
-- Tunnel state (under `policyMu`): `stripeKey`, `currency`, `unitCents`,
-  `passes map[string]int64` (pass → credits left) and `usedSessions
-  map[string]bool` (redeemed Stripe session ids). `setPolicy` seeds them from
-  the register policy (sandbox tunnels clear the Stripe key and credits);
-  `applyGrant` applies the token record's Stripe key/currency/unit cents.
+- Tunnel state (under `policyMu`): `stripeKey`, `currency`, `unitCents`.
+  `setPolicy` sets them from the register policy (sandbox tunnels clear the
+  Stripe key and credits); `applyGrant` applies the token record's Stripe
+  key/currency/unit cents. In 0.4.1 visitor passes and redeemed Stripe session
+  ids moved to the Server-wide `passStore` (see Milestone 6).
 - Visitor pass lookup (`passFromRequest`): `Authorization: Bearer imok_pass_...`
   first, then cookie `imok_pass` with the same prefix. Anything else is no pass.
 - `admit` on a paywalled tunnel (`stripeKey != ""` and `price > 0`): before
@@ -190,18 +191,50 @@ database: state is in memory plus the token JSON file and the audit JSONL file.
     (the literal placeholder is not escaped) and `cancel_url=https://<host>/`.
     Stripe errors → `502 payment provider error, try again soon`.
   - `GET /_imok/unlock?session_id=...`: missing id → `400`; already redeemed
-    → `409 this checkout session was already redeemed` (checked before and
-    again under the lock after verification); Stripe verify error / unknown
-    session → `502 payment provider error, try again soon`; not paid → `402
-    payment not completed yet, pay first: /_imok/pay`; paid → mint
-    `imok_pass_<24 random bytes hex>`, store its credits, mark the session
-    used, set `Set-Cookie: imok_pass=...; Path=/; HttpOnly; Secure;
-    SameSite=Lax; Max-Age=86400`, and return `200` with JSON
+    → `409 this checkout session was already redeemed` (checked before Stripe
+    verification and atomically again when redeeming in the `passStore` after
+    verification); Stripe verify error / unknown session → `502 payment
+    provider error, try again soon`; not paid → `402 payment not completed
+    yet, pay first: /_imok/pay`; paid → mint `imok_pass_<24 random bytes
+    hex>`, store its credits in the `passStore`, mark the session used, set
+    `Set-Cookie: imok_pass=...; Path=/; HttpOnly; Secure; SameSite=Lax;
+    Max-Age=86400`, and return `200` with JSON
     `{"pass":"imok_pass_...","credits":N,"price":N}` for API callers or a dark
     HTML page showing the token for browsers.
-- Passes live only in the tunnel session's memory: they end when the tunnel
-  closes or the server restarts. Stripe session ids are single-use per tunnel
-  session.
+
+### Milestone 6 (0.4.1) — pass persistence, failed-request refunds, edge guards
+
+- Edge-route flood guards: `handleRequest` checks max concurrent requests and
+  the per-IP rate limiter before the reserved `/_imok/pay` and `/_imok/unlock`
+  routes (same order as 0.4.0; documented and tested in 0.4.1). Rapid
+  `/_imok/pay` hits return `429` before a new Stripe POST; rapid `/_imok/unlock`
+  is also `429`; audit decision `rate_limited`.
+- `passes.go`: Server-wide `passStore` (mutex) with `passes map[string]int64`
+  keyed by `tunnelHost + ":" + passToken`, and global `usedSessions
+  map[string]bool` keyed by Stripe session id. `openPassStore(path)` loads the
+  JSON file: missing/empty = empty store, corrupt JSON or an invalid entry
+  (empty key, negative credits) = startup error (fail shut).
+- Server flag `--passes-file` (env `IMOK_PASSES_FILE`, default empty =
+  in-memory store on `Server`). With a path, each mint, deduction and refund
+  saves the whole store atomically: temp file in the same folder, mode 0600,
+  fsync, rename, folder fsync. `deduct`, `refund` and `redeem` roll back memory
+  on a save error. Mint/deduction save failures return `500 could not save
+  pass`; no free request and no unusable pass.
+- Pass store is no longer reset by `setPolicy`: a pass works again when the
+  same host reconnects, and with `--passes-file` it survives a server reload.
+  Redeemed session ids are global, so a replay returns `409` across reconnects,
+  tunnels and restarts.
+- Refund on failed service: `refundFailedRequest` runs only for a two-way
+  request on a Stripe-paywalled tunnel with `entry.Cost > 0` and a visitor
+  pass. It is called when sending the new stream or data fails (`502 tunnel
+  offline` / `tunnel write failed`), when `http.ReadResponse` fails (`502
+  tunnel error`: local app closed, offline or timed out), and when the local
+  app answers with status `>= 500`. It adds the charge back to the pass
+  (`passStore.refund`, persisted when `--passes-file` is set), subtracts
+  `spent`, and sets `entry.Cost = 0` so the failed response has no
+  `X-Imok-Cost` and no `request_metered` line. One-way diode requests keep the
+  charge (`202 Accepted` at the edge). Refund errors are logged and the charge
+  stays.
 
 ### Kept from 0.3.0
 
@@ -331,14 +364,20 @@ Every event is one line written by `auditLogger.log` from: `tunnel_open` /
    `{CHECKOUT_SESSION_ID}` filled in.
 5. `handleUnlock` rejects a redeemed id (`409`), calls `verifyCheckoutSession`
    (`GET /v1/checkout/sessions/{id}`, `payment_status == "paid"`), rejects
-   unpaid (`402`), then mints `imok_pass_...`, stores credits, marks the
-   session used, sets the `imok_pass` cookie and returns the pass (JSON or
-   HTML).
+   unpaid (`402`), then mints `imok_pass_...`, stores credits and marks the
+   session used atomically in the Server `passStore` (saved to
+   `--passes-file` when set), sets the `imok_pass` cookie and returns the pass
+   (JSON or HTML).
 6. Later requests with the cookie or `Authorization: Bearer imok_pass_...`
-   pass the `admit` check, spend `price` credits from the pass, and are
-   audited as `request_allowed` + `request_metered` (`cost = price`). When the
-   pass has fewer than `price` credits, the visitor gets the `402` paywall
-   again.
+   pass the `admit` check, spend `price` credits from the pass (saved when
+   `--passes-file` is set), and are audited as `request_allowed` +
+   `request_metered` (`cost = price`). When the pass has fewer than `price`
+   credits, the visitor gets the `402` paywall again.
+7. If a two-way paywalled request fails before an answer (tunnel offline,
+   read/tunnel error, local timeout) or the local app returns `5xx`, the
+   charged `price` credits go back to that pass and the response has no meter
+   cost. A one-way diode request keeps the charge because the `202` was
+   delivered at the edge.
 
 ### 5.7 Self-host and local dev
 
@@ -347,8 +386,9 @@ Every event is one line written by `auditLogger.log` from: `tunnel_open` /
   limits) and `deploy/Caddyfile`.
 - Local dev: `./imok server --listen 127.0.0.1:8088 --public-scheme http
   --token testtoken --admin-token admin123 --tokens-file tokens.json
-  --audit-log audit.jsonl --sandbox-per-hour 2`; `./imok http 9112 --name demo1
-  --server ws://127.0.0.1:8088/ws --token testtoken`.
+  --passes-file passes.json --audit-log audit.jsonl --sandbox-per-hour 2`;
+  `./imok http 9112 --name demo1 --server ws://127.0.0.1:8088/ws --token
+  testtoken`.
 
 ## 6. Configuration
 
@@ -362,7 +402,8 @@ Server flags: `--listen` (127.0.0.1:8088), `--base-domain` (botarena.fun),
 `--admin-token` / `IMOK_ADMIN_TOKEN` (fallback token), `--public-scheme`,
 `--max-lifetime` (0), `--rate-limit` (5), `--rate-burst` (10),
 `--max-concurrent` (32), `--tokens-file` / `IMOK_TOKENS_FILE` (empty),
-`--sandbox-per-hour` (5), `--audit-log` / `IMOK_AUDIT_LOG` (empty).
+`--passes-file` / `IMOK_PASSES_FILE` (empty), `--sandbox-per-hour` (5),
+`--audit-log` / `IMOK_AUDIT_LOG` (empty).
 MCP: env `IMOK_SERVER`, `IMOK_TOKEN`; tool args `port`, `ttl`, `one_way`,
 `name`, `token`.
 
@@ -383,13 +424,14 @@ Binary frames `[1 byte][4 bytes stream id][payload]`, stream 0 = control.
 
 | Path | Lines | Role |
 |---|---|---|
-| `main.go` | 456 | flags, wizard, `runServer`, `runHTTP`, `runMCP` entry, usage |
-| `server.go` | 1602 | registry, proxy, offer policy, sandbox, flood guard, diode, admin auth, token auth/grant, audit hooks, inspector |
+| `main.go` | 464 | flags, wizard, `runServer`, `runHTTP`, `runMCP` entry, usage |
+| `server.go` | 1641 | registry, proxy, offer policy, sandbox, flood guard, diode, admin auth, token auth/grant, audit hooks, inspector |
+| `passes.go` | 217 | server-wide pass store, atomic JSON file, deduct/refund, session redemption |
 | `tokens.go` | 374 | token records, atomic JSON store, constant-time lookup, masks |
 | `tokens_api.go` | 115 | `/api/tokens` GET/POST/DELETE, `kickToken` |
-| `audit.go` | 97 |
-| `stripe.go` | 151 | Stripe Checkout client (stdlib only): create/verify sessions |
-| `stripe_test.go` | 496 | mock Stripe server and full paywall tests | append-only JSONL audit logger |
+| `audit.go` | 97 | append-only JSONL audit logger |
+| `stripe.go` | 158 | Stripe Checkout client (stdlib only): create/verify sessions, `IMOK_STRIPE_API_BASE` demo override |
+| `stripe_test.go` | 813 | mock Stripe server, paywall tests, reconnect/reload persistence, refunds |
 | `limiter.go` | 141 | per-IP token bucket, fixed-window counter, client IP |
 | `protocol.go` | 128 | frames and JSON messages (server side) |
 | `stream.go` | 55 | queued reader for one stream |
@@ -401,7 +443,7 @@ Binary frames `[1 byte][4 bytes stream id][payload]`, stream 0 = control.
 | `server_test.go` | 1115 | auth, limits, diode, budget, ask, tokens, sandbox cap, audit |
 | `sdk_mcp_test.go` | 590 | sandbox, SDK end to end, MCP |
 | `skills/imok-tunnel/SKILL.md` | 133 | agent skill |
-| `README.md` | 673 | user/operator docs |
+| `README.md` | 687 | user/operator docs |
 | `deploy/` | ~44 | systemd + Caddy templates (placeholders only) |
 | `AUDIT.md` | this file | audit report |
 
@@ -409,7 +451,7 @@ Binary frames `[1 byte][4 bytes stream id][payload]`, stream 0 = control.
 
 - `gofmt -l -w *.go pkg/imok/*.go` clean, `go vet ./...` clean,
   `go test ./...` pass, `go test -race ./...` pass.
-- 23 Go tests (all pass, race-clean). New in 0.4.0 (`stripe_test.go`):
+- 26 Go tests (all pass, race-clean). New in 0.4.0 (`stripe_test.go`):
   - `TestStripePaywallFlow`: mock Stripe `httptest` server (`POST` and `GET`
     `/v1/checkout/sessions`). Unpaid request → `402` HTML (contains host,
     `Pay with Stripe`, `/_imok/pay`, price) and `402` JSON via `Accept:
@@ -445,7 +487,21 @@ Binary frames `[1 byte][4 bytes stream id][payload]`, stream 0 = control.
     (lowercased), `--unit-cents`; defaults `eur` / `100` / empty key; rejects
     non-restricted key, bad currency, `0` and non-numeric cents; protocol
     JSON carries `stripeKey`, `currency`, `unitCents`.
-- 19 tests from 0.3.0 still pass unchanged (control host auth, rate limit,
+- New in 0.4.1 (`stripe_test.go`):
+  - `TestStripePassPersistsAcrossReconnectAndReload`: with `--passes-file`,
+    pay → unlock gives a 20-credit pass; one request leaves 18 and writes the
+    file atomically with mode 0600. Close the tunnel and reconnect the same
+    host → pass works again (16 credits) and replaying the session id → `409`.
+    Stop the server and start a fresh one from the same passes file → pass
+    works (14 credits) and replaying the session id → `409`.
+  - `TestStripeRefundOnLocalFailure`: local app `500` → visitor gets `500`,
+    balance returns to 20, no `X-Imok-Cost`. Offline tunnel (client closes
+    while request is in flight) → visitor gets `502`, balance returns to 20.
+    One-way diode request → `202`, balance stays 18 (charge kept).
+  - `TestStripePayRateLimited` (from 0.4.0) covers fix 1: rapid `/_imok/pay`
+    returns `429` before a new Stripe POST, and rapid `/_imok/unlock` returns
+    `429`.
+- 20 tests from 0.3.0 and earlier still pass unchanged (control host auth, rate limit,
   concurrency, diode leak, budget/caps, ask-first, sandbox register/limits,
   token API/revoke, sandbox cap, audit, client IP, SDK, MCP).
   - `TestTokensAdminAPIAndPersistence`: `/api/tokens` needs auth (401);
@@ -498,11 +554,11 @@ Binary frames `[1 byte][4 bytes stream id][payload]`, stream 0 = control.
   anonymous CLI tunnels up, third refused with the exact message.
 - Unit tests cover logic; live VPS checks are in section 9.1 below.
 
-0.4.0 local checks: full `go test -race ./...` with the mock Stripe server
-above; `./imok version` prints `imok 0.4.0`; `./imok http --help` lists the
-three Stripe flags. Live VPS results from 0.3.0 are below; 0.4.0 is deployed and
-checked separately (see the deploy note in the commit). Real Stripe Checkout is
-not called in tests (mock only); no live Stripe key was used.
+0.4.1 local checks: `gofmt` clean, `go vet ./...` clean, full
+`go test -race ./...` pass with the mock Stripe server above; `./imok version`
+prints `imok 0.4.1`. 0.4.0 is live on the VPS and was checked separately (see
+the deploy note in the commit); 0.4.1 is not deployed yet. Real Stripe Checkout
+is not called in tests (mock only); no live Stripe key was used.
 
 ### 9.1 Live VPS verification (after deploy)
 
@@ -578,19 +634,24 @@ Still open:
 - **Audit log**: append-only but not hash-chained or signed; a local root user
   can rewrite it. No rotation (grows forever), no log of admin API calls.
   Path includes the query string.
-- **Stripe paywall limits**: passes and redeemed session ids are in memory per
-  tunnel session, so a tunnel close/restart loses paid credits (no ledger,
-  no webhook verification, no refunds) and a session id is only single-use
-  per tunnel session, not globally across tunnels. `/_imok/pay` and
-  `/_imok/unlock` are unauthenticated by design (the visitor pays); payment is
-  verified only by `payment_status == "paid"` from the restricted key's GET
-  session call (no webhook signature check). The edge routes sit behind the
-  tunnel's concurrency and per-IP rate-limit guards, so hammering `/_imok/pay` hits
-  `429` before a new Stripe call is made (`TestStripePayRateLimited`). The Stripe
-  key travels in the tunnel register message like the token and in the token
-  JSON file in plain text; logs never print it. On a one-way tunnel a pass is
-  charged before the 202 diode response. The Stripe API host is
-  `https://api.stripe.com` (the website host `stripe.com` is not the API).
+- **Stripe paywall limits**: passes live in a Server-wide store keyed by
+  `tunnelHost + ":" + passToken`; redeemed Stripe session ids are global.
+  Reconnects on the same host keep passes; with `--passes-file` they and the
+  redeemed ids also survive a server restart (atomic 0600 JSON; corrupt file =
+  startup error). Without `--passes-file` they are in memory only and a
+  restart loses paid credits. The pass file holds live pass tokens, so treat
+  it as a secret. There is no Stripe refund, ledger or webhook check; payment
+  is verified only by `payment_status == "paid"` from the restricted key's
+  GET session call. Failed two-way requests refund pass credits when the local
+  app is offline, times out or returns `5xx`; a one-way diode request keeps
+  the charge. `/_imok/pay` and `/_imok/unlock` are unauthenticated by design
+  (the visitor pays) but sit behind the tunnel's concurrency and per-IP
+  rate-limit guards, so hammering `/_imok/pay` hits `429` before a new Stripe
+  call is made (`TestStripePayRateLimited`). The Stripe key travels in the
+  tunnel register message like the token and in the token JSON file in plain
+  text; logs never print it. The Stripe API host is `https://api.stripe.com`
+  (the website host `stripe.com` is not the API); `IMOK_STRIPE_API_BASE`
+  overrides it for mock demos and must stay unset in production.
 - **State per session**: reconnect resets meter, budget, caps.
 - **Approval is terminal only**; no browser approval page, no SSO.
 - **One-way**: request body read fully (up to 32 MB) before 202; slow clients
