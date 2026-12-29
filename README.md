@@ -666,3 +666,7 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 - One-way diode (`--one-way`): the server drops all local app responses; the visitor gets `202` at once. The client also stops reading responses back, but a modified client cannot make the server forward them.
 - HTTP/1.1 per request stream (one local connection per request); add WebSocket upgrade passthrough, keep-alive multiplexing, and raw TCP/UDP listeners.
 - Single VPS is a single point of failure; add a health-checked second edge and anycast/GeoDNS later.
+
+## License
+
+imok is free software under the GNU General Public License v3.0. See [LICENSE](LICENSE). You can use, study, share and change it. If you share a changed version, you must share its source under the same license.
