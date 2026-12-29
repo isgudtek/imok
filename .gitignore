@@ -6,3 +6,6 @@
 /.agents/
 /.claude/
 /skills-lock.json
+
+# local migration notes (old host and ops details, never commit)
+/MIGRATION-NOTES.md
