@@ -70,6 +70,9 @@ type policyMsg struct {
 	MaxRequests uint64 `json:"maxRequests,omitempty"`
 	MaxBytes    int64  `json:"maxBytes,omitempty"`
 	OneWay      bool   `json:"oneWay,omitempty"`
+	StripeKey   string `json:"stripeKey,omitempty"`
+	Currency    string `json:"currency,omitempty"`
+	UnitCents   int    `json:"unitCents,omitempty"`
 }
 
 type acceptedMsg struct {
@@ -189,6 +192,13 @@ type Config struct {
 	MaxRequests uint64
 	MaxBytes    int64
 
+	// Stripe paywall for priced tunnels: a restricted key (rk_live_ or
+	// rk_test_), the currency (default "eur") and the price of one credit in
+	// cents (default 100). A token record's stripe_key takes precedence.
+	StripeKey string
+	Currency  string
+	UnitCents int
+
 	// OnAsk answers an ask-first request. Returning true lets the request
 	// through. Nil means deny.
 	OnAsk func(AskEvent) bool
@@ -284,6 +294,9 @@ func Listen(ctx context.Context, cfg Config) (*Tunnel, error) {
 			MaxRequests: cfg.MaxRequests,
 			MaxBytes:    cfg.MaxBytes,
 			OneWay:      cfg.OneWay,
+			StripeKey:   cfg.StripeKey,
+			Currency:    cfg.Currency,
+			UnitCents:   cfg.UnitCents,
 		},
 	})
 	if err := t.send(frameRegister, 0, reg); err != nil {

@@ -52,6 +52,12 @@ type policyMsg struct {
 	MaxRequests uint64 `json:"maxRequests,omitempty"`
 	MaxBytes    int64  `json:"maxBytes,omitempty"`
 	OneWay      bool   `json:"oneWay,omitempty"`
+	// Stripe paywall: an optional restricted key (rk_live_ / rk_test_), the
+	// currency (default eur) and the price of one credit in cents (default
+	// 100). A token record's stripe_key takes precedence over this one.
+	StripeKey string `json:"stripeKey,omitempty"`
+	Currency  string `json:"currency,omitempty"`
+	UnitCents int    `json:"unitCents,omitempty"`
 }
 
 // askMsg tells the client that a visitor request waits for the owner's OK.

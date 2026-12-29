@@ -19,7 +19,7 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 var debugOn = os.Getenv("IMOK_DEBUG") != ""
 
@@ -44,6 +44,11 @@ type clientConfig struct {
 	budget      int64
 	maxRequests uint64
 	maxBytes    int64
+
+	// Stripe paywall key, currency and price of one credit in cents.
+	stripeKey string
+	currency  string
+	unitCents int
 }
 
 func parseHTTPArgs(args []string) (clientConfig, error) {
@@ -51,6 +56,9 @@ func parseHTTPArgs(args []string) (clientConfig, error) {
 		serverURL: "wss://hub.botarena.fun/ws",
 		localHost: "127.0.0.1",
 		token:     os.Getenv("IMOK_TOKEN"),
+		stripeKey: os.Getenv("IMOK_STRIPE_KEY"),
+		currency:  "eur",
+		unitCents: 100,
 	}
 	if v := os.Getenv("IMOK_SERVER"); v != "" {
 		cfg.serverURL = v
@@ -118,6 +126,28 @@ func parseHTTPArgs(args []string) (clientConfig, error) {
 					return cfg, fmt.Errorf("invalid --max-bytes: %s", val)
 				}
 				cfg.maxBytes = n
+			case "stripe-key":
+				if val != "" && !strings.HasPrefix(val, "rk_live_") && !strings.HasPrefix(val, "rk_test_") {
+					return cfg, fmt.Errorf("invalid --stripe-key: use a restricted key (rk_live_... or rk_test_...)")
+				}
+				cfg.stripeKey = val
+			case "currency":
+				c := strings.ToLower(strings.TrimSpace(val))
+				if len(c) != 3 {
+					return cfg, fmt.Errorf("invalid --currency %q (use a 3-letter code such as eur or usd)", val)
+				}
+				for _, r := range c {
+					if r < 'a' || r > 'z' {
+						return cfg, fmt.Errorf("invalid --currency %q (use a 3-letter code such as eur or usd)", val)
+					}
+				}
+				cfg.currency = c
+			case "unit-cents":
+				n, err := strconv.Atoi(val)
+				if err != nil || n < 1 {
+					return cfg, fmt.Errorf("invalid --unit-cents: %s (use a whole number of cents, 1 or more)", val)
+				}
+				cfg.unitCents = n
 			default:
 				return cfg, fmt.Errorf("unknown flag --%s", key)
 			}
@@ -267,6 +297,7 @@ func runHTTP(args []string) {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Println("Usage: imok http <local-port> [--name name] [--domain custom.host] [--server wss://hub.botarena.fun/ws] [--token token] [--local-host 127.0.0.1]")
 			fmt.Println("       [--approve | --access open|ask] [--one-way] [--price credits] [--budget credits] [--max-requests n] [--max-bytes size]")
+			fmt.Println("       [--stripe-key rk_live_...] [--currency eur] [--unit-cents 100]   (Stripe paywall for priced tunnels)")
 			return
 		}
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -388,8 +419,12 @@ Offer flags for imok http (enforced by the server for every visitor):
   --budget N           most credits visitors may spend through the tunnel
   --max-requests N     most allowed requests for this tunnel
   --max-bytes SIZE     most traffic for this tunnel (e.g. 10MB)
+  --stripe-key KEY     Stripe restricted key (rk_live_... / rk_test_...) for the 402 paywall
+  --currency CODE      currency for Stripe checkout (default eur)
+  --unit-cents N       price of one credit in cents (default 100)
 
 Token: pass --token, or set IMOK_TOKEN in the environment for client and server.
+Stripe: --stripe-key also reads IMOK_STRIPE_KEY. A token record with stripe_key wins.
 Without a token (when the server has one), a tunnel runs in the anonymous sandbox:
 random name only, 15 minutes, 50 requests, 5 MB.`)
 }

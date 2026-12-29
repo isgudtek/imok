@@ -36,6 +36,9 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request) {
 		if !reveal {
 			for i := range list {
 				list[i].Token = maskToken(list[i].Token)
+				if list[i].StripeKey != "" {
+					list[i].StripeKey = maskToken(list[i].StripeKey)
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, list)

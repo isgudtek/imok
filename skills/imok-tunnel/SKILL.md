@@ -60,6 +60,8 @@ Offer flags (enforced by the server for every visitor):
 | `--budget N` | Most credits visitors may spend. | `402` |
 | `--max-requests N` | Most allowed requests for this tunnel. | `429` |
 | `--max-bytes SIZE` | Most response bytes (for example `10MB`). | `429` |
+| `--stripe-key KEY` | Stripe restricted key (`rk_live_...` / `rk_test_...`). Turns the `402` into a real paywall: visitors pay at `/_imok/pay`, unlock a pass at `/_imok/unlock`, then send `Authorization: Bearer imok_pass_...` or the `imok_pass` cookie. | `402` |
+| `--currency CODE` / `--unit-cents N` | Stripe currency (default `eur`) and price of one credit in cents (default `100`). | — |
 
 With no flags the tunnel is open and unmetered. Interactive setup: run `./imok`
 with no arguments in a terminal (or `./imok http` with no port) and answer the
@@ -121,8 +123,9 @@ set, the meter (`meter 4/15 cr @5`) and the caps. Refused requests (`403`,
 
 - HTTP only over one connection per request; WebSocket upgrade passthrough,
   raw TCP/UDP and HTTP/2 to the local app are not supported yet.
-- Credits are a counter (no payment provider, no x402 yet). State lives in the
-  tunnel session: a reconnect starts a fresh meter and budget.
+- Credits are a counter without `--stripe-key`; with a key the `402` is a
+  Stripe Checkout paywall. Passes and meters live in the tunnel session: a
+  reconnect or server restart resets them. No x402 yet.
 - The approval answer is the owner's terminal only. No browser approval page.
 - The public service uses one shared token and a 1-hour session limit.
 - Flood limits: default 5 requests/s per visitor IP per tunnel (burst 10) and

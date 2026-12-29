@@ -147,7 +147,7 @@ imok http 3000 --approve --price 2 --budget 10     # all of it together
 ```
 
 - `--approve` (same as `--access ask`): every new visitor request stops and shows up in the owner's terminal as `ASK GET /book from <ip> — y+Enter allow · a always · n deny`. Type `y` and Enter to allow this one request, `a` and Enter to allow all requests for the rest of the session, or `n` and Enter to deny. No answer in 60 s means deny. The visitor gets `403` with the reason. When the owner allows all, the access mode changes to `open`.
-- `--price N` and `--budget N`: each allowed request costs `N` credits (the meter counts them, the server adds an `X-Imok-Cost` response header). When the next request would pass the budget, the visitor gets `402` with the credits left and the price. Credits are a plain counter in this version, no payment provider.
+- `--price N` and `--budget N`: each allowed request costs `N` credits (the meter counts them, the server adds an `X-Imok-Cost` response header). When the next request would pass the budget, the visitor gets `402` with the credits left and the price. Without a Stripe key, credits are a plain counter. With `--stripe-key`, the `402` becomes a real paywall (next section).
 - `--max-requests N`: after `N` allowed requests the visitor gets `429`.
 - `--max-bytes SIZE` (for example `30KB`, `100MB`): after that many response bytes the visitor gets `429`.
 - Default (no flags) is `open` and unmetered, same as before.
@@ -160,6 +160,72 @@ In a terminal, the client uses two columns. The right column holds a small QR co
 
 The client reconnects by itself with backoff. Ctrl+C stops cleanly.
 
+### Stripe paywall (`402` → real checkout) for priced tunnels
+
+Add `--stripe-key` to a priced tunnel and the `402` becomes a real paywall. Only
+Go's standard library is used (`net/http`, `net/url`, `encoding/json`); there is
+no Stripe SDK. Stripe restricted keys only (`rk_live_...` or `rk_test_...`).
+
+```sh
+imok http 3000 --price 2 --budget 20 --stripe-key rk_live_...   # 2 credits per call, 20-credit pack
+imok http 3000 --price 1 --stripe-key rk_test_... --currency usd --unit-cents 50
+```
+
+Flags: `--stripe-key` (or `IMOK_STRIPE_KEY`; the token record's `stripe_key`
+wins), `--currency` (default `eur`), `--unit-cents` (price of one credit in
+cents, default `100`; `50` = 0.50 per credit).
+
+How it works:
+
+- The tunnel record in the store may carry `stripe_key`, `stripe_currency` and
+  `unit_amount_cents`. If `stripe_key` is set there, it takes precedence over
+  the client's `--stripe-key`, and its currency/unit cents win too. The key is
+  masked in `GET /api/tokens` like the token itself, unless `?reveal=1`. It is
+  never written to the audit log, the inspector or `requests.json`.
+- A request to a paywalled tunnel needs a visitor pass: `Authorization: Bearer
+  imok_pass_...` or the `imok_pass` cookie. The server keeps a pass → credits
+  left table and a set of already-redeemed Stripe session ids per tunnel.
+- No pass, or too few credits left → `402 Payment Required`:
+  - API callers (`Accept: application/json` or `X-Imok-Format: json`):
+    `{"error":"payment_required","price":N,"pay_url":"https://<host>/_imok/pay"}`
+  - Browsers: a dark HTML page with the tunnel host, the price per request
+    and a **Pay with Stripe** button.
+- A pass with enough credits pays the request: the server deducts `price`
+  credits and allows the request (it still counts as `request_metered` in
+  `audit.jsonl`, with `cost`). When the pass runs out, the visitor gets `402`
+  again. With a Stripe key, `--budget` only sizes the credit pack; it does not
+  cap total sales, because each pass is paid for separately.
+- `GET /_imok/pay` on the tunnel host creates a Stripe Checkout Session for a
+  credit pack of `max(budget, price*10)` credits:
+  `mode=payment`, one line item with `unit_amount = credits * unitCents`,
+  quantity 1, `metadata[tunnel_host]` and `metadata[credits]`,
+  `success_url=https://<host>/_imok/unlock?session_id={CHECKOUT_SESSION_ID}`,
+  `cancel_url=https://<host>/`. The visitor gets `303 See Other` to Stripe.
+- `GET /_imok/unlock?session_id=...` asks Stripe for that session and checks
+  `payment_status == "paid"`. A session id can be redeemed only once: a replay
+  gets `409 Conflict`. On success the server mints `imok_pass_<48 hex>`, puts
+  the credits into the pass table, sets the cookie
+  `imok_pass=...; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400` and
+  returns the pass: JSON (`{"pass":"imok_pass_...","credits":N,"price":N}`)
+  for API callers, or a dark HTML page with the token for browsers.
+- The two edge routes exist only on tunnels with a Stripe key; otherwise the
+  request goes to the local app as usual. They sit behind the tunnel's
+  concurrency and per-IP rate-limit guards (`429` when exceeded), and do not
+  count against caps, budget or passes.
+- The Stripe API base is `https://api.stripe.com`; tests replace it with a
+  mock server.
+
+```sh
+# 1. unlock with curl after paying on the Stripe page
+curl -s -H 'Accept: application/json' \
+  "https://<host>/_imok/unlock?session_id=cs_test_..."
+# -> {"pass":"imok_pass_...","credits":20,"price":2}
+
+# 2. use the pass as a Bearer token until the credits run out
+curl -s -H "Authorization: Bearer imok_pass_..." https://<host>/api/data
+# -> 200 ... X-Imok-Cost: 2
+```
+
 ### What a visitor sees
 
 | Situation | Status | Body |
@@ -169,7 +235,13 @@ The client reconnects by itself with backoff. Ctrl+C stops cleanly.
 | Ask-first, owner denied | `403` | `access denied by the owner` |
 | Ask-first, no owner answer in 60 s | `403` | `access request timed out: the owner did not answer` |
 | Ask-first, tunnel closed while waiting | `502` | `tunnel closed` |
-| Priced tunnel, budget would be passed | `402` | `payment required: N credits left, this request costs M credits` |
+| Priced tunnel, budget would be passed (no Stripe key) | `402` | `payment required: N credits left, this request costs M credits` |
+| Priced tunnel with Stripe key, no pass or pass empty | `402` | JSON `{"error":"payment_required","price":N,"pay_url":"..."}` or dark HTML page with **Pay with Stripe** |
+| Stripe key set: `GET /_imok/pay` | `303` | redirect to Stripe Checkout for a `max(budget, price*10)` credit pack |
+| Stripe key set: `GET /_imok/unlock?session_id=...`, session paid and new | `200` | pass token (JSON or HTML) + `Set-Cookie: imok_pass=...` |
+| Same session id redeemed again | `409` | `this checkout session was already redeemed` |
+| Session not paid yet | `402` | `payment not completed yet, pay first: /_imok/pay` |
+| Stripe error or unknown session | `502` | `payment provider error, try again soon` |
 | Request cap reached | `429` | `request limit reached: this tunnel sells N requests` |
 | Byte cap reached | `429` | `traffic limit reached: X of Y used` |
 | Request body bigger than 32 MB | `413` | `request body too large` |
@@ -234,6 +306,9 @@ Each record (JSON array in the file, mode 0600):
   "max_bytes": 0,
   "force_one_way": true,
   "force_approve": false,
+  "stripe_key": "rk_live_...",
+  "stripe_currency": "eur",
+  "unit_amount_cents": 50,
   "created_at": "2026-12-29T00:00:00Z"
 }
 ```
@@ -256,6 +331,11 @@ Each record (JSON array in the file, mode 0600):
   client may ask for less; the server clamps to the lower of the two.
 - Enterprise policy locks: `force_one_way: true` turns `--one-way` on, and
   `force_approve: true` turns ask-first on, whatever the client asks for.
+- Stripe fields: `stripe_key` (restricted key, `rk_live_...` or `rk_test_...`;
+  masked in `GET /api/tokens` unless `?reveal=1`), `stripe_currency` (default
+  `eur`) and `unit_amount_cents` (price of one credit in cents; `50` = 0.50 per
+  credit). A record's `stripe_key` takes precedence over the client's
+  `--stripe-key`.
 
 Admin REST API on the control host (same admin token as the inspector: Bearer
 or Basic):
@@ -263,7 +343,7 @@ or Basic):
 | Call | What it does |
 |---|---|
 | `POST /api/tokens` | Create a token from a JSON record (all fields optional; `label` and locks are yours to set). If `token` is empty the server generates `imok_live_<24 random bytes as hex>`. `201` with the full record. Duplicate token → `409`. Bad field → `400`. |
-| `GET /api/tokens` | JSON array of all records. Token values are masked (`imok_live_…abcd`); add `?reveal=1` for full values. |
+| `GET /api/tokens` | JSON array of all records. Token and `stripe_key` values are masked (`imok_live_…abcd`, `…wxyz`); add `?reveal=1` for full values. |
 | `DELETE /api/tokens/{token}` | Revoke: removes the token from disk and memory and disconnects every live tunnel using it (`E token revoked`). `200 {"revoked":true,"disconnected":N}`; unknown token → `404`. |
 
 Without `--tokens-file`, the three calls answer `404 token store not configured
@@ -555,6 +635,8 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 | `tokens.go` | token records, atomic JSON store, constant-time lookup, masks |
 | `tokens_api.go` | `/api/tokens` create/list/revoke and live-session kick |
 | `audit.go` | append-only JSONL compliance log |
+| `stripe.go` | Stripe Checkout client (stdlib only): create and verify sessions |
+| `stripe_test.go` | mock Stripe server: 402 HTML/JSON, pay redirect, unlock, replay, pass use, record precedence |
 | `limiter.go` | per-IP token bucket, hourly sandbox counter, visitor IP lookup |
 | `protocol.go` | frame types and JSON messages (server side) |
 | `stream.go` | queued reader for one stream |
@@ -562,7 +644,7 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 | `approve.go` | owner answers from stdin (y / a / n) |
 | `mcp.go` | `imok mcp`: MCP JSON-RPC 2.0 over stdio (3 tools) |
 | `pkg/imok/` | embeddable Go SDK (`Listen`, `Config`, `Tunnel`); no terminal deps |
-| `server_test.go`, `sdk_mcp_test.go` | tests: auth, rate limit, concurrency, diode, sandbox, SDK, MCP |
+| `server_test.go`, `sdk_mcp_test.go`, `stripe_test.go` | tests: auth, rate limit, concurrency, diode, sandbox, tokens, audit, Stripe paywall, SDK, MCP |
 | `deploy/` | systemd unit and Caddyfile templates (placeholders only) |
 | `skills/imok-tunnel/SKILL.md` | agent skill: download, configure, recipes |
 | `README.md` | this file |
@@ -577,7 +659,7 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 - Flood limits: per visitor IP per tunnel (`--rate-limit`, `--rate-burst`, default 5/s burst 10) and open requests per tunnel (`--max-concurrent`, default 32). Refused requests count toward the rate limit.
 - Each tunnel session is closed after `--max-lifetime` (free plan: 1 hour; sandbox: 15 minutes). A new tunnel gets a new session.
 - Offer flags are enforced on the server, so a visitor cannot skip them. `--approve` uses the client's terminal as the answer channel; the visitor sees only `403` until the owner answers. The approval answer channel is the tunnel owner's client, not a browser page; add SSO and an approval page later.
-- Credits (`--price`, `--budget`) are a counter only. No payment provider, no persistent balance yet.
+- Credits (`--price`, `--budget`) without `--stripe-key` are a counter only. With `--stripe-key` the `402` is a real Stripe Checkout paywall: visitor passes (`imok_pass_...`, per tunnel, credits in memory) and single-use Stripe session ids. Passes are lost when the tunnel closes or the server restarts (the buyer paid; no refund/ledger yet). Stripe calls use a restricted key and never appear in logs or audit lines.
 - Names are first-come while no tunnel with that name is online. The shared token can claim any free name; add per-user tokens tied to vanity domains (a token store and admin API are planned).
 - Custom domains are accepted when DNS already points at the VPS and the client registered the host; add TXT verification for stricter ownership.
 - Caps are totals per tunnel session (`--max-requests`, `--max-bytes`). Flood limits are in memory per server process and reset on restart.

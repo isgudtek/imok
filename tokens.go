@@ -23,16 +23,22 @@ const tokenPrefix = "imok_live_"
 
 // tokenRecord is the on-disk and API schema. Keep the JSON tags stable.
 type tokenRecord struct {
-	Token          string    `json:"token"`
-	Label          string    `json:"label"`
-	AllowedNames   []string  `json:"allowed_names"`
-	AllowedDomains []string  `json:"allowed_domains"`
-	MaxLifetime    string    `json:"max_lifetime"`
-	MaxRequests    uint64    `json:"max_requests"`
-	MaxBytes       int64     `json:"max_bytes"`
-	ForceOneWay    bool      `json:"force_one_way"`
-	ForceApprove   bool      `json:"force_approve"`
-	CreatedAt      time.Time `json:"created_at"`
+	Token          string   `json:"token"`
+	Label          string   `json:"label"`
+	AllowedNames   []string `json:"allowed_names"`
+	AllowedDomains []string `json:"allowed_domains"`
+	MaxLifetime    string   `json:"max_lifetime"`
+	MaxRequests    uint64   `json:"max_requests"`
+	MaxBytes       int64    `json:"max_bytes"`
+	ForceOneWay    bool     `json:"force_one_way"`
+	ForceApprove   bool     `json:"force_approve"`
+	// Stripe paywall: restricted key (rk_live_ / rk_test_), currency
+	// (default eur) and the price of one credit in cents. The key is masked
+	// in GET /api/tokens unless ?reveal=1, like Token.
+	StripeKey       string    `json:"stripe_key,omitempty"`
+	StripeCurrency  string    `json:"stripe_currency,omitempty"`
+	UnitAmountCents int       `json:"unit_amount_cents,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 var (
@@ -306,7 +312,41 @@ func normalizeTokenRecord(rec *tokenRecord) error {
 	if rec.MaxBytes < 0 {
 		return errors.New("max_bytes must be 0 or more")
 	}
+	rec.StripeKey = strings.TrimSpace(rec.StripeKey)
+	if rec.StripeKey != "" && !strings.HasPrefix(rec.StripeKey, "rk_live_") && !strings.HasPrefix(rec.StripeKey, "rk_test_") {
+		return errors.New("stripe_key must be a restricted key (rk_live_... or rk_test_...)")
+	}
+	if strings.TrimSpace(rec.StripeCurrency) != "" {
+		c := normalizeCurrency(rec.StripeCurrency)
+		if c == "" {
+			return fmt.Errorf("bad stripe_currency %q (use a 3-letter code such as eur or usd)", rec.StripeCurrency)
+		}
+		rec.StripeCurrency = c
+	} else {
+		rec.StripeCurrency = "eur"
+	}
+	if rec.UnitAmountCents < 0 {
+		return errors.New("unit_amount_cents must be 0 or more")
+	}
 	return nil
+}
+
+// normalizeCurrency lowers and trims the currency, or returns "" when bad.
+// An empty value is allowed (callers apply the "eur" default).
+func normalizeCurrency(c string) string {
+	c = strings.ToLower(strings.TrimSpace(c))
+	if c == "" {
+		return ""
+	}
+	if len(c) != 3 {
+		return ""
+	}
+	for _, r := range c {
+		if r < 'a' || r > 'z' {
+			return ""
+		}
+	}
+	return c
 }
 
 // tokenLifetime reads a record's max_lifetime ceiling (0 = none).

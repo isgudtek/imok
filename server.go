@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net"
@@ -93,6 +95,15 @@ type tunnel struct {
 	oneWay   bool
 	tasks    map[uint64]chan decisionMsg
 	askSeq   atomic.Uint64
+
+	// Stripe paywall state (guarded by policyMu): restricted key, currency,
+	// price of one credit in cents, visitor passes (imok_pass_... -> credits
+	// left) and the Stripe session ids already redeemed for a pass.
+	stripeKey    string
+	currency     string
+	unitCents    int
+	passes       map[string]int64
+	usedSessions map[string]bool
 
 	// Policy locks and audit data for this session.
 	token           string
@@ -590,11 +601,21 @@ func (t *tunnel) setPolicy(p policyMsg) {
 	if p.MaxBytes < 0 {
 		p.MaxBytes = 0
 	}
+	stripeKey := strings.TrimSpace(p.StripeKey)
+	currency := normalizeCurrency(p.Currency)
+	if currency == "" {
+		currency = "eur"
+	}
+	unitCents := p.UnitCents
+	if unitCents <= 0 {
+		unitCents = 100
+	}
 	s := t.server
 	t.rateLimit, t.rateBurst, t.maxConcurrent = s.rateLimit, s.rateBurst, s.maxConcurrent
 	if t.sandbox {
 		// Anonymous tunnels are free sandboxes: no credits, hard caps.
 		p.Price, p.Budget = 0, 0
+		stripeKey = ""
 		if p.MaxRequests == 0 || p.MaxRequests > sandboxMaxRequests {
 			p.MaxRequests = sandboxMaxRequests
 		}
@@ -610,6 +631,11 @@ func (t *tunnel) setPolicy(p policyMsg) {
 	t.maxReqs = p.MaxRequests
 	t.maxBytes = p.MaxBytes
 	t.oneWay = p.OneWay
+	t.stripeKey = stripeKey
+	t.currency = currency
+	t.unitCents = unitCents
+	t.passes = map[string]int64{}
+	t.usedSessions = map[string]bool{}
 	t.policyMu.Unlock()
 }
 
@@ -647,6 +673,16 @@ func (t *tunnel) applyGrant(rec *tokenRecord) {
 	}
 	if rec.MaxBytes > 0 && (t.maxBytes == 0 || t.maxBytes > rec.MaxBytes) {
 		t.maxBytes = rec.MaxBytes
+	}
+	// A token record's Stripe settings take precedence over the client's.
+	if rec.StripeKey != "" {
+		t.stripeKey = rec.StripeKey
+		if c := normalizeCurrency(rec.StripeCurrency); c != "" {
+			t.currency = c
+		}
+		if rec.UnitAmountCents > 0 {
+			t.unitCents = rec.UnitAmountCents
+		}
 	}
 }
 
@@ -756,9 +792,15 @@ func (t *tunnel) resolveAsk(dm decisionMsg) {
 // and counted the request. Otherwise it returns the HTTP status, the message
 // for the visitor and the audit decision.
 func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int, string, string) {
+	pass := passFromRequest(r)
 	t.policyMu.Lock()
 	askMode := t.access == "ask"
 	status, msg, decision := t.checkLocked()
+	if status == 0 && t.stripeKey != "" && t.price > 0 {
+		if rem, ok := t.passes[pass]; pass == "" || !ok || rem < t.price {
+			status, msg, decision = http.StatusPaymentRequired, paywallMsg, auditDecisionFunds
+		}
+	}
 	t.policyMu.Unlock()
 	if status != 0 {
 		// Do not bother the owner with a request that cannot be paid or served.
@@ -779,10 +821,234 @@ func (t *tunnel) admit(ctx context.Context, r *http.Request, entry *reqLog) (int
 	if status, msg, d := t.checkLocked(); status != 0 {
 		return status, msg, d
 	}
+	paywalled := t.stripeKey != "" && t.price > 0
+	if paywalled {
+		rem, ok := t.passes[pass]
+		if pass == "" || !ok || rem < t.price {
+			return http.StatusPaymentRequired, paywallMsg, auditDecisionFunds
+		}
+		t.passes[pass] = rem - t.price
+	}
 	t.allowed++
 	t.spent += t.price
 	entry.Cost = t.price
 	return 0, "", decision
+}
+
+// ---- Stripe paywall: visitor passes, 402 page and /_imok routes ----
+
+const (
+	passPrefix = "imok_pass_"
+	// paywallMsg is the sentinel message admit returns for a missing or
+	// empty visitor pass, so handleRequest can render the 402 paywall.
+	paywallMsg = "payment_required"
+)
+
+// passFromRequest reads a visitor pass from `Authorization: Bearer
+// imok_pass_...` or the imok_pass cookie. It returns "" when none is present.
+func passFromRequest(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(auth, "Bearer ") {
+		if p := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")); strings.HasPrefix(p, passPrefix) {
+			return p
+		}
+	}
+	if c, err := r.Cookie("imok_pass"); err == nil && strings.HasPrefix(c.Value, passPrefix) {
+		return c.Value
+	}
+	return ""
+}
+
+// newPass mints imok_pass_<24 random bytes as hex>.
+func newPass() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return passPrefix + hex.EncodeToString(b), nil
+}
+
+// wantsJSON reports whether the visitor asked for the JSON form of the
+// paywall (API callers and agents) instead of the HTML page.
+type payInfo struct {
+	key      string
+	currency string
+	unit     int
+	price    int64
+	budget   int64
+}
+
+func (t *tunnel) payInfo() payInfo {
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	return payInfo{key: t.stripeKey, currency: t.currency, unit: t.unitCents, price: t.price, budget: t.budget}
+}
+
+func (t *tunnel) paywallConfigured() bool {
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	return t.stripeKey != ""
+}
+
+func wantsJSON(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept"), "application/json") || strings.EqualFold(r.Header.Get("X-Imok-Format"), "json")
+}
+
+// servePaywall writes the 402 edge paywall: JSON for API callers, a dark HTML
+// page with a Pay with Stripe button for browsers.
+func (t *tunnel) servePaywall(w http.ResponseWriter, r *http.Request, host string, entry *reqLog, start time.Time, decision string) {
+	info := t.payInfo()
+	payURL := t.server.publicScheme + "://" + host + "/_imok/pay"
+	var body []byte
+	if wantsJSON(r) {
+		w.Header().Set("Content-Type", "application/json")
+		body = []byte(fmt.Sprintf("{\"error\":\"payment_required\",\"price\":%d,\"pay_url\":%q}\n", info.price, payURL))
+	} else {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		e := html.EscapeString
+		body = []byte(paywallHTML(e(host), e(payURL), info.price, formatPrice(info.price, info.unit, info.currency)))
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("WWW-Authenticate", `Bearer realm="imok pass"`)
+	w.WriteHeader(http.StatusPaymentRequired)
+	_, _ = w.Write(body)
+	t.finishLog(*entry, start, http.StatusPaymentRequired, int64(len(body)))
+	t.auditRequest(r, host, auditRequestDeny, http.StatusPaymentRequired, decision, 0, 0, int64(len(body)))
+}
+
+// formatPrice renders "2 credits = EUR 1.00" from credits, unit cents and code.
+func formatPrice(credits int64, unitCents int, currency string) string {
+	cur := strings.ToUpper(currency)
+	if cur == "" {
+		cur = "EUR"
+	}
+	cents := credits * int64(unitCents)
+	return fmt.Sprintf("%s %d.%02d", cur, cents/100, cents%100)
+}
+
+func paywallHTML(host, payURL string, price int64, money string) string {
+	return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>402 Payment Required — ` + host + `</title><style>body{background:#0a0a0f;color:#e4e4ef;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:34rem;padding:2rem;text-align:center}h1{font-size:1.5rem;margin:0 0 .5rem}.host{color:#9a9ab0;font-family:ui-monospace,Menlo,monospace}.price{background:#161622;border:1px solid #262636;border-radius:10px;padding:1rem;margin:1.25rem 0}.price b{font-size:1.25rem}a.btn{display:inline-block;background:#635bff;color:#fff;text-decoration:none;font-weight:600;padding:.8rem 1.4rem;border-radius:8px}a.btn:hover{background:#7a73ff}p{color:#9a9ab0;line-height:1.5;font-size:.9rem}code{background:#1a1a26;padding:.15rem .4rem;border-radius:4px}</style></head><body><main><h1>402 Payment Required</h1><p class="host">` + host + `</p><div class="price">One request costs <b>` + itoa(price) + ` credits</b><br><span>~ ` + money + `</span></div><a class="btn" href="` + payURL + `">Pay with Stripe</a><p>After payment you get a visitor pass. API callers get JSON with <code>Accept: application/json</code>.</p></main></body></html>`
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// handlePayRoute dispatches GET /_imok/pay and GET /_imok/unlock on a tunnel
+// host that has a Stripe key configured.
+func (t *tunnel) handlePayRoute(w http.ResponseWriter, r *http.Request, host string, entry *reqLog, start time.Time) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		t.deny(w, r, host, entry, start, http.StatusMethodNotAllowed, "method not allowed", auditDecisionDeny)
+		return
+	}
+	switch r.URL.Path {
+	case "/_imok/pay":
+		t.handlePay(w, r, host, entry, start)
+	case "/_imok/unlock":
+		t.handleUnlock(w, r, host, entry, start)
+	}
+}
+
+// handlePay creates a Stripe Checkout Session for a credit pack and redirects
+// the visitor to Stripe (303 See Other).
+func (t *tunnel) handlePay(w http.ResponseWriter, r *http.Request, host string, entry *reqLog, start time.Time) {
+	info := t.payInfo()
+	if info.key == "" || info.price <= 0 {
+		t.deny(w, r, host, entry, start, http.StatusBadRequest, "this tunnel has no paywall", auditDecisionDeny)
+		return
+	}
+	pack := info.price * 10
+	if info.budget > pack {
+		pack = info.budget
+	}
+	base := t.server.publicScheme + "://" + host
+	success := base + "/_imok/unlock?session_id={CHECKOUT_SESSION_ID}"
+	cancel := base + "/"
+	checkoutURL, _, err := createCheckoutSession(info.key, success, cancel, host, info.currency, int(pack), info.unit)
+	if err != nil {
+		t.server.logger.Printf("stripe checkout failed for %s: %v", host, err)
+		t.deny(w, r, host, entry, start, http.StatusBadGateway, "payment provider error, try again soon", auditDecisionDeny)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Location", checkoutURL)
+	w.WriteHeader(http.StatusSeeOther)
+	t.finishLog(*entry, start, http.StatusSeeOther, 0)
+	t.auditRequest(r, host, auditRequestAllow, http.StatusSeeOther, auditDecisionOpen, 0, 0, 0)
+}
+
+// handleUnlock verifies a paid Stripe Checkout Session, mints a visitor pass,
+// sets the imok_pass cookie and returns the pass token. A session id can be
+// redeemed only once.
+func (t *tunnel) handleUnlock(w http.ResponseWriter, r *http.Request, host string, entry *reqLog, start time.Time) {
+	sid := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if sid == "" {
+		t.deny(w, r, host, entry, start, http.StatusBadRequest, "missing session_id", auditDecisionDeny)
+		return
+	}
+	info := t.payInfo()
+	if info.key == "" {
+		t.deny(w, r, host, entry, start, http.StatusBadRequest, "this tunnel has no paywall", auditDecisionDeny)
+		return
+	}
+	t.policyMu.Lock()
+	redeemed := t.usedSessions[sid]
+	t.policyMu.Unlock()
+	if redeemed {
+		t.deny(w, r, host, entry, start, http.StatusConflict, "this checkout session was already redeemed", auditDecisionDeny)
+		return
+	}
+	paid, credits, err := verifyCheckoutSession(info.key, sid)
+	if err != nil {
+		t.server.logger.Printf("stripe verify failed for %s: %v", host, err)
+		t.deny(w, r, host, entry, start, http.StatusBadGateway, "payment provider error, try again soon", auditDecisionDeny)
+		return
+	}
+	if !paid {
+		t.deny(w, r, host, entry, start, http.StatusPaymentRequired, "payment not completed yet, pay first: /_imok/pay", auditDecisionFunds)
+		return
+	}
+	pass, err := newPass()
+	if err != nil {
+		t.deny(w, r, host, entry, start, http.StatusInternalServerError, "could not create pass", auditDecisionDeny)
+		return
+	}
+	t.policyMu.Lock()
+	if t.usedSessions[sid] {
+		t.policyMu.Unlock()
+		t.deny(w, r, host, entry, start, http.StatusConflict, "this checkout session was already redeemed", auditDecisionDeny)
+		return
+	}
+	t.passes[pass] = int64(credits)
+	t.usedSessions[sid] = true
+	t.policyMu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     "imok_pass",
+		Value:    pass,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   86400,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	var body []byte
+	if wantsJSON(r) {
+		w.Header().Set("Content-Type", "application/json")
+		body = []byte(fmt.Sprintf("{\"pass\":%q,\"credits\":%d,\"price\":%d}\n", pass, credits, info.price))
+	} else {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		e := html.EscapeString
+		body = []byte(unlockHTML(e(host), e(pass), credits, info.price))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+	t.finishLog(*entry, start, http.StatusOK, int64(len(body)))
+	t.auditRequest(r, host, auditRequestAllow, http.StatusOK, auditDecisionOpen, 0, 0, int64(len(body)))
+}
+
+func unlockHTML(host, pass string, credits int, price int64) string {
+	return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pass unlocked — ` + host + `</title><style>body{background:#0a0a0f;color:#e4e4ef;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:38rem;padding:2rem;text-align:center}h1{font-size:1.5rem;margin:0 0 .5rem}.host{color:#9a9ab0;font-family:ui-monospace,Menlo,monospace}.box{background:#161622;border:1px solid #262636;border-radius:10px;padding:1rem;margin:1.25rem 0;text-align:left;word-break:break-all}code{background:#1a1a26;padding:.15rem .4rem;border-radius:4px;font-family:ui-monospace,Menlo,monospace}p{color:#9a9ab0;line-height:1.5;font-size:.9rem}</style></head><body><main><h1>Payment received</h1><p class="host">` + host + `</p><div class="box"><b>Your pass (` + itoa(int64(credits)) + ` credits, ` + itoa(price) + ` per request)</b><br><br><code>` + pass + `</code></div><p>Your browser is now unlocked with the <code>imok_pass</code> cookie.</p><p>API callers: send <code>Authorization: Bearer ` + pass + `</code> or the cookie <code>imok_pass=` + pass + `</code>.</p></main></body></html>`
 }
 
 // checkLocked returns a refusal when the budget or a cap is used up. Caller
@@ -794,7 +1060,9 @@ func (t *tunnel) checkLocked() (int, string, string) {
 	if t.maxBytes > 0 && t.down.Load() >= t.maxBytes {
 		return http.StatusTooManyRequests, fmt.Sprintf("traffic limit reached: %s of %s used", fmtBytes(t.down.Load()), fmtBytes(t.maxBytes)), auditDecisionRate
 	}
-	if t.budget > 0 && t.spent+t.price > t.budget {
+	// With a Stripe paywall each visitor pass carries its own credits, so the
+	// tunnel budget only sizes the credit pack; it does not cap total sales.
+	if t.budget > 0 && !(t.stripeKey != "" && t.price > 0) && t.spent+t.price > t.budget {
 		return http.StatusPaymentRequired, fmt.Sprintf("payment required: %d credits left, this request costs %d credits", t.budget-t.spent, t.price), auditDecisionFunds
 	}
 	return 0, "", ""
@@ -1091,6 +1359,8 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 	entry := reqLog{Time: start, Host: host, Method: method, Path: path}
 
 	// Flood guards: concurrent streams per tunnel, then rate per visitor IP.
+	// They run before the reserved Stripe edge routes too, so /_imok/pay and
+	// /_imok/unlock cannot be used to hammer Stripe without limit.
 	if t.maxConcurrent > 0 && int(t.active.Load()) > t.maxConcurrent {
 		t.deny(w, r, host, &entry, start, http.StatusTooManyRequests, fmt.Sprintf("too many concurrent requests: this tunnel allows %d at once", t.maxConcurrent), auditDecisionRate)
 		return
@@ -1100,8 +1370,19 @@ func (t *tunnel) handleRequest(w http.ResponseWriter, r *http.Request, host stri
 		return
 	}
 
+	// Reserved Stripe edge routes: these never reach the local app and do not
+	// count against caps, budget or visitor passes.
+	if (r.URL.Path == "/_imok/pay" || r.URL.Path == "/_imok/unlock") && t.paywallConfigured() {
+		t.handlePayRoute(w, r, host, &entry, start)
+		return
+	}
+
 	status, msg, decision := t.admit(r.Context(), r, &entry)
 	if status != 0 {
+		if status == http.StatusPaymentRequired && msg == paywallMsg {
+			t.servePaywall(w, r, host, &entry, start, decision)
+			return
+		}
 		t.deny(w, r, host, &entry, start, status, msg, decision)
 		return
 	}
