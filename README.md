@@ -670,4 +670,4 @@ The deployment uses one wildcard certificate for `*.botarena.fun`, issued via Cl
 
 ## License
 
-imok is free software under the GNU General Public License v3.0. See [LICENSE](LICENSE). You can use, study, share and change it. If you share a changed version, you must share its source under the same license.
+imok is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE). You can use, change and share it, including in closed-source products. Keep the copyright and license notices, and state any changes you make.

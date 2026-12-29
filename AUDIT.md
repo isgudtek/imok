@@ -401,7 +401,7 @@ Binary frames `[1 byte][4 bytes stream id][payload]`, stream 0 = control.
 | `server_test.go` | 1115 | auth, limits, diode, budget, ask, tokens, sandbox cap, audit |
 | `sdk_mcp_test.go` | 590 | sandbox, SDK end to end, MCP |
 | `skills/imok-tunnel/SKILL.md` | 133 | agent skill |
-| `README.md` | 672 | user/operator docs |
+| `README.md` | 673 | user/operator docs |
 | `deploy/` | ~44 | systemd + Caddy templates (placeholders only) |
 | `AUDIT.md` | this file | audit report |
 
