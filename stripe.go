@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +18,13 @@ import (
 //
 // stripeAPIBase points at the Stripe API. Tests replace it with an httptest
 // server URL (stripe_test.go). The real API host is api.stripe.com.
-var stripeAPIBase = "https://api.stripe.com"
+// IMOK_STRIPE_API_BASE overrides it for local demos with a mock Stripe server.
+var stripeAPIBase = func() string {
+	if v := strings.TrimSpace(os.Getenv("IMOK_STRIPE_API_BASE")); v != "" {
+		return v
+	}
+	return "https://api.stripe.com"
+}()
 
 var stripeHTTPClient = &http.Client{Timeout: 20 * time.Second}
 

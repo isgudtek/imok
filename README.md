@@ -213,7 +213,8 @@ How it works:
   concurrency and per-IP rate-limit guards (`429` when exceeded), and do not
   count against caps, budget or passes.
 - The Stripe API base is `https://api.stripe.com`; tests replace it with a
-  mock server.
+  mock server. For a demo without real payments, set `IMOK_STRIPE_API_BASE`
+  to a mock Stripe server URL on the server; leave it unset in production.
 
 ```sh
 # 1. unlock with curl after paying on the Stripe page
